@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,7 @@ import aiomysql
 
 from evms import no_ocpp, transactions
 from evms.charger_handler import handler
+from evms.modbus_settlement import ModbusSettlementJournal
 from evms.seed_dev_db import seed
 from evms.transactions import TransactionError, create_transaction, settle_transaction
 
@@ -33,9 +35,13 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 await cursor.execute(f'CREATE DATABASE `{self.database}` CHARACTER SET utf8mb4')
         self.addAsyncCleanup(self._drop_database)
         self.enterContext(patch.dict(transactions.SQL_DB, {**self.server, 'db': self.database}, clear=True))
-        self.logs = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assets = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.logs = self.assets / 'schemas' / 'transaction_log'
+        self.logs.mkdir(parents=True)
+        self.journal = ModbusSettlementJournal(self.logs.parent / 'modbus_settlement.sqlite3')
         self.enterContext(patch.object(handler, 'TRA_LOG_PATH', str(self.logs)))
         self.enterContext(patch.object(no_ocpp, 'TRA_LOG_PATH', str(self.logs)))
+        self.enterContext(patch.object(no_ocpp, 'stop_journal', self.journal))
         schema = Path(__file__).resolve().parents[1] / 'db' / 'schema.sql'
         for statement in schema.read_text(encoding='utf-8').split(';'):
             if statement.strip():
@@ -77,6 +83,63 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def _balance(self):
         [(balance,)] = await self._execute('SELECT `Balance` FROM `User` WHERE `Account`=%s', ('qa-member',))
         return balance
+
+    async def _restart_service(self):
+        env = {
+            **os.environ,
+            'EVMS_ASSETS_PATH': str(self.assets),
+            'EVMS_DB_HOST': self.server['host'],
+            'EVMS_DB_PORT': str(self.server['port']),
+            'EVMS_DB_USER': self.server['user'],
+            'EVMS_DB_PASSWORD': self.server['password'],
+            'EVMS_DB_NAME': self.database,
+            'EVMS_JWT_SECRET': uuid4().hex,
+            'EVMS_SQL_BACKUP_ENABLED': 'false',
+            'EVMS_LINE_SERVICE': 'false',
+        }
+        # A fresh Python process runs the normal FastAPI startup handlers. The
+        # charger is deliberately absent, so the job cannot obtain a new sample.
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', '''
+import asyncio
+from evms.main import app
+from evms.no_ocpp import stop_journal
+
+async def start():
+    async with app.router.lifespan_context(app):
+        for _ in range(120):
+            if not stop_journal.pending():
+                return
+            await asyncio.sleep(0.1)
+        raise RuntimeError('Modbus settlement still pending after service startup')
+
+asyncio.run(start())
+''',
+            cwd=Path(__file__).resolve().parents[1], env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        self.assertEqual(process.returncode, 0, output.decode(errors='replace'))
+
+    async def _modbus_charger(self, mode='power:tou'):
+        with patch.object(no_ocpp, 'AsyncModbusTcpClient'):
+            charger = no_ocpp.no_ocpp('127.0.0.1', 502, 'QA-MODBUS', 7000, 'Test', 901, mode, 0)
+        member = {'Account': 'qa-member', 'CardId': 'ABCDEF01', 'Name': 'Test Member',
+                  'LineUid': None, 'Balance': 100, 'PricingRate': 0.8}
+        self._set_meter(charger, 2 * 65536 - 50)
+        await charger.start_transaction(member)
+        return charger
+
+    @staticmethod
+    def _set_meter(charger, ticks):
+        words = [0] * 24
+        words[16:18] = [ticks & 0xFFFF, ticks >> 16]
+        charger.meter = charger.get_meter_value(words)
 
     async def test_concurrent_duplicate_stops_and_replay_charge_once(self):
         transaction_id = await self._create()
@@ -138,40 +201,81 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._charge(transaction_id), (None, None, None))
 
     async def test_modbus_tou_persists_total_and_retries_frozen_stop(self):
-        with patch.object(no_ocpp, 'AsyncModbusTcpClient'):
-            charger = no_ocpp.no_ocpp('127.0.0.1', 502, 'QA-MODBUS', 7000, 'Test', 901, 'power:tou', 0)
-
-        def meter(ticks):
-            words = [0] * 24
-            words[16:18] = [ticks & 0xFFFF, ticks >> 16]
-            charger.meter = charger.get_meter_value(words)
-
-        member = {'Account': 'qa-member', 'CardId': 'ABCDEF01', 'Name': 'Test Member',
-                  'LineUid': None, 'Balance': 100, 'PricingRate': 0.8}
-        meter(2 * 65536 - 50)
-        await charger.start_transaction(member)
+        charger = await self._modbus_charger()
         transaction_id = charger.t_start['transaction_id']
         with patch.object(charger, 'get_tou', side_effect=[('sub_peak', 3.63), ('peak', 5.8), ('peak', 5.8)]):
-            meter(2 * 65536 + 50)
+            self._set_meter(charger, 2 * 65536 + 50)
             self.assertEqual(charger.log_t_info(), 1.0)
             self.assertEqual(charger.log_t_info(), 0.0)
-            meter(2 * 65536 + 100)
+            self._set_meter(charger, 2 * 65536 + 100)
             await self._execute("CREATE TRIGGER reject_test_debit BEFORE UPDATE ON `User` FOR EACH ROW "
                                 "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Synthetic debit failure'")
             with self.assertRaises(aiomysql.MySQLError):
                 await charger.stop_transaction()
         self.assertFalse(charger.switch)
         self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
-        meter(2 * 65536 + 120)
+        self._set_meter(charger, 2 * 65536 + 120)
         await self._execute('DROP TRIGGER reject_test_debit')
         await asyncio.gather(charger.control_loop(), charger.stop_transaction(), charger.stop_transaction())
         _, energy, fee = await self._charge(transaction_id, 'QA-MODBUS')
         self.assertEqual(energy, 1.5)
         self.assertAlmostEqual(fee, 5.224, places=3)
         self.assertAlmostEqual(await self._balance(), 94.776, places=3)
+        self.assertEqual(self.journal.pending(), [])
         log = self.logs / f'{transaction_id}_QA-MODBUS.log'
         self.assertEqual([json.loads(line)['charged_energy'] for line in log.read_text(encoding='utf-8').splitlines()[1:]],
                          [0.0, 1.0, 1.0, 1.5])
+
+    async def test_modbus_restart_replays_tou_stop_after_database_failure(self):
+        charger = await self._modbus_charger()
+        transaction_id = charger.t_start['transaction_id']
+        stop_time = charger.t_start['start_time'] + 60
+        with patch.object(charger, 'get_tou', side_effect=[('sub_peak', 3.63), ('peak', 5.8)]):
+            self._set_meter(charger, 2 * 65536 + 50)
+            self.assertEqual(charger.log_t_info(), 1.0)
+            self._set_meter(charger, 2 * 65536 + 100)
+            await self._execute("CREATE TRIGGER reject_test_debit BEFORE UPDATE ON `User` FOR EACH ROW "
+                                "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Synthetic debit failure'")
+            with patch.object(no_ocpp, 'get_utc_timestamp', return_value=stop_time), self.assertRaises(aiomysql.MySQLError):
+                await charger.stop_transaction()
+        [snapshot] = self.journal.pending()
+        self.assertEqual(snapshot.stop_time, stop_time)
+        self.assertEqual(snapshot.energy, 1.5)
+        self.assertAlmostEqual(snapshot.fee, 5.224)
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
+        self.assertEqual(await self._balance(), 100)
+
+        await self._execute('DROP TRIGGER reject_test_debit')
+        await self._execute('UPDATE `User` SET `PricingRate`=3 WHERE `Account`=%s', ('qa-member',))
+        await self._execute('UPDATE `LiveSettings` SET `Tou`=%s WHERE `Name`=%s', ('changed-rate', 'Default'))
+        await self._restart_service()
+        await self._restart_service()
+        stopped, energy, fee = await self._charge(transaction_id, 'QA-MODBUS')
+        self.assertEqual((stopped, energy), (stop_time, 1.5))
+        self.assertAlmostEqual(fee, 5.224, places=3)
+        self.assertAlmostEqual(await self._balance(), 94.776, places=3)
+        self.assertEqual(self.journal.pending(), [])
+
+    async def test_modbus_restart_after_commit_before_journal_cleanup_debits_once(self):
+        charger = await self._modbus_charger('power:4')
+        transaction_id = charger.t_start['transaction_id']
+        self._set_meter(charger, 2 * 65536 + 100)
+
+        async def commit_then_interrupt(**data):
+            self.assertTrue(await settle_transaction(**data))
+            raise asyncio.CancelledError
+
+        with patch('evms.modbus_settlement.settle_transaction', commit_then_interrupt), self.assertRaises(asyncio.CancelledError):
+            await charger.stop_transaction()
+        self.assertEqual(len(self.journal.pending()), 1)
+        closed = await self._charge(transaction_id, 'QA-MODBUS')
+        self.assertEqual(closed[1], 1.5)
+        self.assertAlmostEqual(closed[2], 4.8, places=3)
+        self.assertAlmostEqual(await self._balance(), 95.2, places=3)
+        await self._restart_service()
+        self.assertEqual(self.journal.pending(), [])
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), closed)
+        self.assertAlmostEqual(await self._balance(), 95.2, places=3)
 
     async def test_ocpp_start_reconnect_and_concurrent_stop_use_the_same_transaction(self):
         await self._execute(

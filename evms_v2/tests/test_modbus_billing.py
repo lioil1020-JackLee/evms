@@ -1,7 +1,12 @@
+import sqlite3
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from evms import no_ocpp
+from evms.modbus_settlement import ModbusSettlementJournal, ModbusStop
 
 
 class ModbusBillingTest(unittest.IsolatedAsyncioTestCase):
@@ -71,3 +76,57 @@ class ModbusBillingTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(no_ocpp.my_sql, 'link_and_exec', AsyncMock()) as lookup:
             await charger.control_loop()
             lookup.assert_not_called()
+
+    async def test_card_held_during_restart_needs_a_new_tap(self):
+        charger = self.charger
+        charger.card = 'ABCDEF01'
+        charger.meter = {'switch': False}
+        with patch.object(no_ocpp.my_sql, 'link_and_exec', AsyncMock(return_value=[])) as lookup:
+            await charger.control_loop()
+            await charger.control_loop()
+            lookup.assert_not_called()
+            charger.card = '00000000'
+            await charger.control_loop()
+            charger.card = 'ABCDEF01'
+            await charger.control_loop()
+            lookup.assert_awaited_once()
+
+    async def test_journal_write_error_retains_stop_sample_and_defers_settlement(self):
+        charger = self.charger
+        self._start('time:4')
+        charger.switch = True
+        charger.t_start['transaction_id'] = 1901
+        charger.user_info['Account'] = 'qa-member'
+        self._sample(11)
+        charger.meter['total_energy'] = 11.5
+        stop = ModbusStop('QA-MODBUS', 1901, 'qa-member', 190, 1.5, 4.8)
+        with (patch.object(no_ocpp.stop_journal, 'record', side_effect=[sqlite3.OperationalError('test'), stop]) as record,
+              patch.object(no_ocpp.stop_journal, 'settle', AsyncMock()) as settle):
+            with patch.object(no_ocpp, 'get_utc_timestamp', return_value=190), self.assertRaises(sqlite3.Error):
+                await charger.stop_transaction()
+            self.assertFalse(charger.switch)
+            settle.assert_not_called()
+            charger.meter['total_energy'] = 20
+            with patch.object(no_ocpp, 'get_utc_timestamp', return_value=500):
+                await charger.control_loop()
+            first, second = [call.args[0] for call in record.call_args_list]
+            self.assertEqual(first, second)
+            self.assertEqual((second.stop_time, second.energy), (190, 1.5))
+            self.assertAlmostEqual(second.fee, 4.8)
+            settle.assert_awaited_once_with(stop)
+
+
+class ModbusSettlementJournalTest(unittest.TestCase):
+    def test_first_sample_survives_reopen_and_duplicate_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'modbus_settlement.sqlite3'
+            path.touch()  # Service exited during the first initialization.
+            journal = ModbusSettlementJournal(path)
+            self.assertFalse(journal.has_pending('QA-MODBUS'))
+            stop = ModbusStop('QA-MODBUS', 1901, 'qa-member', 190, 1.5, 4.8)
+            self.assertEqual(journal.record(stop), stop)
+            reopened = ModbusSettlementJournal(path)
+            self.assertEqual(reopened.record(replace(stop, energy=6, fee=9, stop_time=200)), stop)
+            self.assertEqual(reopened.pending(), [stop])
+            self.assertTrue(reopened.has_pending('QA-MODBUS'))
+            self.assertFalse(reopened.has_pending('QA-OTHER'))

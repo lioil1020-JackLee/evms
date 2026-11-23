@@ -10,6 +10,7 @@ load_dotenv(PROJECT_PATH / '.env')
 ASSETS_PATH = str(PROJECT_PATH / getenv('EVMS_ASSETS_PATH', 'evms_assets'))
 TOU_PATH = f'{ASSETS_PATH}/schemas/tou_profile'
 TRA_LOG_PATH = f'{ASSETS_PATH}/schemas/transaction_log'
+MODBUS_STOP_DB = Path(ASSETS_PATH) / 'schemas' / 'modbus_settlement.sqlite3'
 LOGIN_LOG_PATH = f'{ASSETS_PATH}/schemas/login_log'
 LIVE_SET_PATH = f'{ASSETS_PATH}/schemas/live_settings'
 SERVER_EVENTS_PATH = f'{ASSETS_PATH}/server_events'

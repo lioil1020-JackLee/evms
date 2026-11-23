@@ -1,22 +1,29 @@
-from fastapi import FastAPI, Request, APIRouter
+import asyncio
+import json
+import logging
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+import coloredlogs
+from aiomysql import MySQLError
+from fastapi import APIRouter, Request
 from fastapi_utilities import repeat_every
 from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.exceptions import ConnectionException, ModbusIOException
 from pymodbus.framer import ModbusRtuFramer
-from pymodbus.exceptions import ModbusIOException, ConnectionException
-import asyncio, json, logging, coloredlogs
 
-from aiomysql import MySQLError
-from .public import Link_MySQL, get_utc_timestamp, Tou_Toolbox, LOGGER_STYLES
-from .settings import SQL_DB, TRA_LOG_PATH
-from .transactions import TransactionError, create_transaction, settle_transaction
 from .charger_handler.tariff import get_tou_rate
-from datetime import timedelta, datetime, timezone
+from .modbus_settlement import ModbusSettlementJournal, ModbusStop
+from .public import LOGGER_STYLES, Link_MySQL, Tou_Toolbox, get_utc_timestamp
+from .settings import MODBUS_STOP_DB, SQL_DB, TRA_LOG_PATH
+from .transactions import TransactionError, create_transaction
 
 
 # no_ocpp_charger = FastAPI()
 no_ocpp_charger = APIRouter()
 my_sql = Link_MySQL(SQL_DB)
 tou_tool = Tou_Toolbox()
+stop_journal = ModbusSettlementJournal(MODBUS_STOP_DB)
 
 logger = logging.getLogger('noOCPP')
 coloredlogs.install(
@@ -27,8 +34,8 @@ coloredlogs.install(
 class no_ocpp():
     def __init__(self, host: str, port: int, charger_id: str, rated_power: int, alias: str, charger_num: int, mode: str, dev_id: int):
         self.meter = {}
-        self.card = '00000000'
-        self._last_card = self.card
+        self.card = None
+        self._last_card = None
         self.host = host
         self.port = port
         self.legal = False
@@ -40,7 +47,8 @@ class no_ocpp():
         self.t_start = {}
         self.charge_timer = 0
         self._transaction_lock = asyncio.Lock()
-        self._pending_stop = False
+        self._pending_stop: ModbusStop | None = None
+        self._stop_recorded = False
 
         self.charger_id = charger_id
         self.rated_power = rated_power
@@ -121,6 +129,8 @@ class no_ocpp():
         async with self._transaction_lock:
             if self.t_start:
                 return
+            if stop_journal.has_pending(self.charger_id):
+                raise TransactionError(f'Pending Modbus settlement on {self.charger_id}')
 
             mode, _, price = self.mode.partition(':')
             start_fee = float(price) * user['PricingRate'] if mode == 'once' else 0
@@ -188,7 +198,7 @@ class no_ocpp():
     def get_tou(self):
         return get_tou_rate(self.tou_table, datetime.now(timezone(timedelta(hours=8))))
 
-    def log_t_info(self):
+    def log_t_info(self, *, write=True):
         last_meter = self.t_info['meter_value']
         reading = self.meter['total_energy']
         if reading < last_meter:
@@ -224,7 +234,8 @@ class no_ocpp():
             'tou_name': tou_name,
             'last_update': now,
         }
-        self._write_samples(self.t_info)
+        if write:
+            self._write_samples(self.t_info)
         return period_energy
 
     async def stop_transaction(self):
@@ -232,21 +243,26 @@ class no_ocpp():
             if not self.t_start:
                 return
             self.switch = False
-            if not self._pending_stop:
-                self.log_t_info()
-                self._pending_stop = True
+            if self._pending_stop is None:
+                self.log_t_info(write=False)
+                self._pending_stop = ModbusStop(
+                    charger_id=self.charger_id, transaction_id=self.t_start['transaction_id'],
+                    account=self.user_info['Account'], stop_time=self.t_info['last_update'],
+                    energy=self.t_info['charged_energy'], fee=self.t_info['charge_fee'],
+                )
+            if not self._stop_recorded:
+                self._pending_stop = stop_journal.record(self._pending_stop)
+                self._stop_recorded = True
+                self._write_samples(self.t_info)
 
-            await settle_transaction(
-                charger_id=self.charger_id, transaction_id=self.t_start['transaction_id'],
-                account=self.user_info['Account'], stop_time=self.t_info['last_update'],
-                energy=self.t_info['charged_energy'], fee=self.t_info['charge_fee'],
-            )
+            await stop_journal.settle(self._pending_stop)
             self.user_info = {}
             self.t_info = {}
             self.t_start = {}
             self.charge_timer = 0
             self.low_power = 0
-            self._pending_stop = False
+            self._pending_stop = None
+            self._stop_recorded = False
 
     async def during_transaction(self):
         self.charge_timer += 1
@@ -267,7 +283,8 @@ class no_ocpp():
         await asyncio.sleep(0.1)
 
     async def control_loop(self):
-        new_card = self.card != '00000000' and self.card != self._last_card
+        new_card = (self._last_card is not None and self.card not in (None, '00000000')
+                    and self.card != self._last_card)
         self._last_card = self.card
         if self._pending_stop:
             await self.stop_transaction()
@@ -301,6 +318,23 @@ class devices:
     device: list = []
     runner = [False, False, False, False, False]
 
+
+@no_ocpp_charger.on_event('startup')
+@repeat_every(seconds=5)
+async def retry_pending_stops():
+    try:
+        pending = stop_journal.pending()
+    except (OSError, sqlite3.Error):
+        logger.exception('Could not read the Modbus settlement journal')
+        return
+
+    for stop in pending:
+        try:
+            await stop_journal.settle(stop)
+        except (TransactionError, MySQLError, OSError, sqlite3.Error):
+            logger.exception('Modbus settlement %s on %s will be retried', stop.transaction_id, stop.charger_id)
+
+
 @no_ocpp_charger.on_event('startup')
 async def init_the_chargers():
     sql = my_sql.get_sql_of_query(table = 'Charger', target = ['ChargerId', 'RatedPower', 'Alias', 'ChargerNo', 'Mode', 'IP'], like = {'ChargerId': '%NoOCPP%'})
@@ -330,7 +364,7 @@ async def device1_control():
         await local_device.device_com()
         try:
             await local_device.control_loop()
-        except (TransactionError, MySQLError, ValueError):
+        except (TransactionError, MySQLError, OSError, ValueError, sqlite3.Error):
             logger.exception('%s transaction operation failed', local_device.charger_id)
     else:
         pass
