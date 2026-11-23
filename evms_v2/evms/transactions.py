@@ -1,4 +1,5 @@
 import math
+import time
 from dataclasses import dataclass
 
 import aiomysql
@@ -8,6 +9,13 @@ from .settings import SQL_DB
 
 class TransactionError(RuntimeError):
     """The stored transaction cannot safely be started or settled."""
+
+
+MODBUS_RESOLUTION_PERMISSION = 9
+
+
+class ResolutionPermissionError(TransactionError):
+    """The operator can no longer approve a reconciliation."""
 
 
 @dataclass(frozen=True)
@@ -106,46 +114,95 @@ async def transaction_is_settled(charger_id, transaction_id):
             return row[2] is not None
 
 
+async def _lock_transaction(cursor, charger_id, transaction_id):
+    row = await _find_transaction(cursor, charger_id, transaction_id)
+    if row is None:
+        raise TransactionError(f'Unknown transaction {transaction_id} on {charger_id}')
+    await cursor.execute(
+        'SELECT `No`, `Account`, `StopTime`, `ConnectorId`, `StartTime` '
+        'FROM `Transaction` WHERE `No` = %s FOR UPDATE', (row[0],),
+    )
+    locked_row = await cursor.fetchone()
+    if locked_row is None:
+        raise TransactionError(f'Transaction {transaction_id} disappeared before settlement')
+    return locked_row
+
+
+async def _write_settlement(cursor, row_id, account, stop_time, energy, fee, *, debit, balance_update_time=None):
+    if not all(math.isfinite(value) and value >= 0 for value in (energy, fee)):
+        raise TransactionError('Invalid energy or fee')
+    user = None
+    if debit:
+        if not account:
+            raise TransactionError('Transaction has no member account')
+        await cursor.execute('SELECT `UserId` FROM `User` WHERE `Account` = %s FOR UPDATE', (account,))
+        user = await cursor.fetchone()
+        if user is None:
+            raise TransactionError('Missing member for transaction')
+    await cursor.execute(
+        'UPDATE `Transaction` SET `StopTime` = %s, `TotalEnergy` = %s, `Fee` = %s WHERE `No` = %s',
+        (stop_time, energy, fee, row_id),
+    )
+    if user is not None:
+        await cursor.execute(
+            'UPDATE `User` SET `Balance` = `Balance` - %s, `LastUpdate` = %s WHERE `UserId` = %s',
+            (fee, balance_update_time if balance_update_time is not None else stop_time, user[0]),
+        )
+
+
 async def settle_transaction(*, charger_id, transaction_id, account, stop_time, energy, fee):
     """Return True for the caller that closes the transaction and deducts the fee."""
     async with aiomysql.connect(**SQL_DB, autocommit=False) as connection:
         async with connection.cursor() as cursor:
-            row = await _find_transaction(cursor, charger_id, transaction_id)
-            if row is None:
-                raise TransactionError(f'Unknown transaction {transaction_id} on {charger_id}')
-
-            # Lock only the matching primary-key row and re-read its latest state.
-            row_id = row[0]
-            await cursor.execute(
-                'SELECT `Account`, `StopTime` FROM `Transaction` WHERE `No` = %s FOR UPDATE',
-                (row_id,),
-            )
-            locked_row = await cursor.fetchone()
-            if locked_row is None:
-                raise TransactionError(f'Transaction {transaction_id} disappeared before settlement')
-            stored_account, stored_stop = locked_row
+            row_id, stored_account, stored_stop, _, _ = await _lock_transaction(cursor, charger_id, transaction_id)
             if stored_stop is not None:
                 return False
             if not stored_account or stored_account != account:
                 raise TransactionError(f'Account mismatch for transaction {transaction_id}')
-            if not all(math.isfinite(value) and value >= 0 for value in (energy, fee)):
-                raise TransactionError(f'Invalid energy or fee for transaction {transaction_id}')
+            await _write_settlement(cursor, row_id, stored_account, stop_time, energy, fee, debit=True)
+        await connection.commit()
+    return True
 
-            await cursor.execute(
-                'SELECT `UserId` FROM `User` WHERE `Account` = %s FOR UPDATE',
-                (stored_account,),
-            )
-            user = await cursor.fetchone()
-            if user is None:
-                raise TransactionError(f'Missing member for transaction {transaction_id}')
 
-            await cursor.execute(
-                'UPDATE `Transaction` SET `StopTime` = %s, `TotalEnergy` = %s, `Fee` = %s WHERE `No` = %s',
-                (stop_time, energy, fee, row_id),
+async def resolve_modbus_transaction(*, charger_id, transaction_id, operator, reason, decision, note,
+                                     energy, fee, sample_time, closing_time, expected_account) -> bool:
+    """Close a marked Modbus transaction and audit the financial decision in one commit."""
+    if decision not in {'debit', 'record_only'} or (decision == 'debit' and fee <= 0):
+        raise TransactionError('Invalid reconciliation decision or debit amount')
+
+    async with aiomysql.connect(**SQL_DB, autocommit=False) as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute('SELECT `permission` FROM `Admin` WHERE `username` = %s FOR UPDATE', (operator,))
+            permission = await cursor.fetchone()
+            if permission is None or permission[0] < MODBUS_RESOLUTION_PERMISSION:
+                raise ResolutionPermissionError('Insufficient reconciliation permission')
+
+            row_id, account, stored_stop, connector, start_time = await _lock_transaction(
+                cursor, charger_id, transaction_id,
             )
-            await cursor.execute(
-                'UPDATE `User` SET `Balance` = `Balance` - %s, `LastUpdate` = %s WHERE `UserId` = %s',
-                (fee, stop_time, user[0]),
-            )
+            if connector != 0:
+                raise TransactionError('Transaction is not a Modbus transaction')
+            if stored_stop is not None:
+                await cursor.execute('SELECT 1 FROM `ModbusReconciliationAudit` WHERE `TransactionNo` = %s FOR UPDATE',
+                                     (row_id,))
+                if await cursor.fetchone():
+                    return False
+                raise TransactionError('Transaction was already closed outside manual reconciliation')
+            if account != expected_account:
+                raise TransactionError('The member account changed after review')
+
+            stop_time = sample_time if sample_time is not None else closing_time
+            if stop_time < start_time or stop_time > closing_time:
+                raise TransactionError('Stop time is outside the transaction interval')
+            debit = decision == 'debit'
+            await _write_settlement(cursor, row_id, account, stop_time, energy, fee, debit=debit,
+                                    balance_update_time=closing_time)
+            await cursor.execute('''
+                INSERT INTO `ModbusReconciliationAudit` (
+                    `TransactionNo`, `ChargerId`, `TransactionId`, `Account`, `Operator`, `ReviewReason`,
+                    `Decision`, `Note`, `SampleTime`, `StopTime`, `ResolvedAt`, `Energy`, `Fee`, `DebitedAmount`
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ''', (row_id, charger_id, transaction_id, account, operator, reason, decision, note, sample_time,
+                  stop_time, int(time.time()), energy, fee, fee if debit else 0))
         await connection.commit()
     return True

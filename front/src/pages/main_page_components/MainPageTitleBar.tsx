@@ -8,7 +8,8 @@ const breadcrumbNameMap: { [key: string]: string } = {
   '/card': '卡片管理',
   '/tou': '時間電價',
   '/accounting': '時段報表',
-  '/history': '歷史紀錄'
+  '/history': '歷史紀錄',
+  '/modbus-reconciliation': 'Modbus 人工對帳'
 };
 
 export default function MainPageTitleBar({ location }: any ) {

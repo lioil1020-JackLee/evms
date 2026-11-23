@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .settings import MODBUS_STOP_DB
-from .transactions import TransactionError, settle_transaction
+from .transactions import TransactionError, settle_transaction, transaction_is_settled
 
 
 @dataclass(frozen=True)
@@ -106,9 +106,12 @@ class ModbusSettlementJournal:
 
     async def settle(self, stop: ModbusStop) -> None:
         with self._connect() as db:
-            if db.execute('SELECT 1 FROM manual_review WHERE charger_id = ? AND transaction_id = ?',
-                          (stop.charger_id, stop.transaction_id)).fetchone():
-                raise ManualReconciliationRequired(f'Modbus transaction {stop.transaction_id} requires review')
+            review = db.execute('SELECT 1 FROM manual_review WHERE charger_id = ? AND transaction_id = ?',
+                                (stop.charger_id, stop.transaction_id)).fetchone()
+        if review:
+            if await transaction_is_settled(stop.charger_id, stop.transaction_id):
+                return
+            raise ManualReconciliationRequired(f'Modbus transaction {stop.transaction_id} requires review')
         await settle_transaction(charger_id=stop.charger_id, transaction_id=stop.transaction_id,
                                  account=stop.account, stop_time=stop.stop_time, energy=stop.energy, fee=stop.fee)
         # Both a fresh commit and an already-settled result make removal safe.

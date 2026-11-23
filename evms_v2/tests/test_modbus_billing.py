@@ -138,7 +138,11 @@ class ModbusSettlementJournalTest(unittest.IsolatedAsyncioTestCase):
             journal.record(stop)
             journal.mark_review(stop.charger_id, stop.transaction_id, 'settlement_conflict')
             with (patch('evms.modbus_settlement.settle_transaction', new_callable=AsyncMock) as settle,
-                  self.assertRaises(ManualReconciliationRequired)):
+                  patch('evms.modbus_settlement.transaction_is_settled', new_callable=AsyncMock) as settled):
+                settled.return_value = False
+                with self.assertRaises(ManualReconciliationRequired):
+                    await journal.settle(stop)
+                settled.return_value = True
                 await journal.settle(stop)
             settle.assert_not_called()
             self.assertEqual(journal.pending(), [stop])

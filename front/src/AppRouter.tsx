@@ -10,6 +10,7 @@ import CardPage from "./pages/main_page_children/CardPage";
 import TouPage from "./pages/main_page_children/TouPage";
 import AccountingPage from "./pages/main_page_children/AccountingPage";
 import HistoryPage from "./pages/main_page_children/HistoryPage";
+import ModbusReconciliationPage from './pages/main_page_children/ModbusReconciliationPage';
 import ChangePasswordPage from "./pages/manager_account_page_children/ChangePasswordPage";
 import AuthExpiredPage from "./pages/AuthExpiredPage";
 import AccountInfo from "./pages/manager_account_page_children/AccountInfo";
@@ -36,6 +37,7 @@ export default function AppRouter({ ColorModeContext }: AppRouterProps ) {
                 { path: 'tou', element: <TouPage /> },
                 { path: 'accounting', element: <AccountingPage /> },
                 { path: 'history', element: <HistoryPage /> },
+                { path: 'modbus-reconciliation', element: <ModbusReconciliationPage /> },
             ]
         },
         {

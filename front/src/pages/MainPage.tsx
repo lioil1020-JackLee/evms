@@ -11,6 +11,7 @@ import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import MonitorIcon from '@mui/icons-material/Monitor';
 import BoltIcon from '@mui/icons-material/Bolt';
 import HistoryIcon from '@mui/icons-material/History';
+import FactCheckOutlinedIcon from '@mui/icons-material/FactCheckOutlined';
 import PaidIcon from '@mui/icons-material/Paid';
 import PersonIcon from '@mui/icons-material/Person';
 import CreditCardIcon from '@mui/icons-material/CreditCard';
@@ -88,7 +89,8 @@ const navLinkList = [
   { icon: <CreditCardIcon />, label: '卡片管理', nav: '/card' },
   { icon: <BoltIcon />, label:'時間電價', nav: '/tou'},
   { icon: <PaidIcon />, label: '時段報表', nav: '/accounting' },
-  { icon: <HistoryIcon />, label:'歷史紀錄', nav: '/history'}
+  { icon: <HistoryIcon />, label:'歷史紀錄', nav: '/history'},
+  { icon: <FactCheckOutlinedIcon />, label: 'Modbus 對帳', nav: '/modbus-reconciliation' },
 ];
 
 const accountButtonMenuItem = [
@@ -343,6 +345,7 @@ export default function MainPage({ ColorModeContext }: MainPageProps ) {
                   <ListItemButton
                     component={Link}
                     to={index === 0 ? '/' : text.nav}
+                    aria-label={text.label}
                     sx={{
                       minHeight: 48,
                       justifyContent: open ? 'initial' : 'center',
@@ -417,6 +420,7 @@ export default function MainPage({ ColorModeContext }: MainPageProps ) {
             component="main"
             sx={{
               width: '100%',
+              minWidth: 0,
               p: 3,
               mt: '44px',
               background: theme.palette.mode === 'dark' ?

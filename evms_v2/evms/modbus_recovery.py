@@ -102,18 +102,22 @@ def _read_final_stop(log, transaction: OpenModbusTransaction) -> ModbusStop:
     return final
 
 
+def modbus_log_path(log_dir: Path, charger_id: str, transaction_id: int) -> Path:
+    if any(char in charger_id for char in '/\\:\0'):
+        raise RecoveryEvidenceError('invalid_log_path')
+    path = (log_dir / f'{transaction_id}_{charger_id}.log').resolve()
+    if path.parent != log_dir.resolve():
+        raise RecoveryEvidenceError('invalid_log_path')
+    return path
+
+
 def recover_stop(log_dir: Path, transaction: OpenModbusTransaction) -> ModbusStop:
     if transaction.matches != 1:
         raise RecoveryEvidenceError('ambiguous_transaction')
     if not transaction.account:
         raise RecoveryEvidenceError('missing_account')
-    if any(char in transaction.charger_id for char in '/\\:\0'):
-        raise RecoveryEvidenceError('invalid_log_path')
-
     try:
-        path = (log_dir / f'{transaction.transaction_id}_{transaction.charger_id}.log').resolve()
-        if path.parent != log_dir.resolve():
-            raise RecoveryEvidenceError('invalid_log_path')
+        path = modbus_log_path(log_dir, transaction.charger_id, transaction.transaction_id)
         with path.open(encoding='utf-8') as log:
             return _read_final_stop(log, transaction)
     except FileNotFoundError as error:

@@ -3,6 +3,7 @@ from starlette.responses import FileResponse, JSONResponse
 
 from pydantic import BaseModel
 import json, os
+from .modbus_reconciliation import router as modbus_reconciliation_router
 from .modbus_settlement import stop_journal
 from .public import Link_MySQL, get_utc_timestamp
 from .settings import SQL_DB
@@ -14,6 +15,7 @@ from .transactions import list_open_modbus_transactions
 import json
 
 crud = APIRouter()
+crud.include_router(modbus_reconciliation_router)
 
 my_sql = Link_MySQL(SQL_DB)
 tou_tool = Tou_Toolbox()

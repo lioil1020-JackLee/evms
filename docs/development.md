@@ -16,7 +16,7 @@ Linux 可用 `python3.12 -m venv .venv`、`.venv/bin/python -m pip install -r ev
 
 將 `EVMS_DB_HOST`、`EVMS_DB_PORT`、`EVMS_DB_USER`、`EVMS_DB_PASSWORD`、`EVMS_DB_NAME` 填成開發資料庫設定。`EVMS_JWT_SECRET` 可用 `python -c "import secrets; print(secrets.token_hex(32))"` 產生，將輸出填入 `.env`。
 
-建立空的開發資料庫，由該資料庫執行 [`db/schema.sql`](../evms_v2/db/schema.sql)。這份 SQL 提供九個資料表的結構。用下列指令建立開發管理帳號、範例 TOU 與站點設定，執行時輸入開發用密碼。
+建立空的開發資料庫，由該資料庫執行 [`db/schema.sql`](../evms_v2/db/schema.sql)。這份 SQL 包含 Modbus 對帳稽核表。用下列指令建立開發管理帳號、範例 TOU 與站點設定，執行時輸入開發用密碼。
 
 ```powershell
 Set-Location evms_v2
@@ -35,7 +35,14 @@ Set-Location evms_v2
 
 ## Modbus 人工對帳
 
-管理員登入後可透過 `/docs` 查詢 `GET /administration/modbusReconciliation`。清單以 `charger_id`、`transaction_id`、`reason`、`marked_at` 標示目前未結的人工項目。用樁號與交易編號對照 MySQL `Transaction` 與 `schemas/transaction_log/{交易編號}_{樁號}.log`，並核對電表及帳務。依站點帳務流程處理完成後，MySQL 已結算的記錄會退出目前清單。SQLite 保留對帳標記及可能已有的快照供查核。
+登入後在側欄開啟 **Modbus 對帳**（`/modbus-reconciliation`）。**待對帳**顯示未結交易、樁號及原因。開啟一筆交易可查看最近 100 筆可讀的採樣、起始電表讀值和已保存快照。日誌截斷時仍會顯示前面可讀的紀錄。日誌身分與資料庫不符時，紀錄僅供查核。交易編號重複時須先釐清資料身分。
+
+只有 `Admin.permission >= 9` 可提交結案。輸入核定電量、費用及對帳備註，選擇處理方式後勾選確認。可帶入身分相符的採樣或快照時間。未採用已保存的時間時，交易停止欄位以結案時間記帳。
+
+- **從會員餘額扣款**適用於確認尚未收取的正數費用。費用扣至原交易的會員帳號。
+- **只結案，餘額不變**適用於已另行收費、免收或其他經核對的處理方式。核定費用會寫入交易，免收時填 `0`。操作紀錄會顯示實際扣款 `0` 元。
+
+結案後交易會移出待對帳清單。**結案紀錄**可查詢操作者、結案時間、核定電量及費用、實際扣款和備註。SQLite 保留原對帳標記及可能已有的快照供查核。管理 API 也可在 `/docs` 查看。
 
 | 原因 | 對帳線索 |
 | --- | --- |
@@ -54,6 +61,6 @@ Set-Location evms_v2
 - 啟用 `EVMS_SQL_BACKUP_ENABLED=true` 前，確認 MySQL 用戶端的 `mysqldump` 在服務路徑內，且站點備份可讀取。排程每小時執行一次。
 - `EVMS_LINE_SERVICE=true` 時需設定 `EVMS_LINE_CHANNEL_ACCESS_TOKEN`。LINE 事件查詢另用 `EVMS_LINE_EVENT_BASE_URL` 與 `EVMS_SITE`，事件服務須可通過 TLS 憑證驗證。
 - 更新後重新登入取得 JWT。手動控制與上傳 API 呼叫端也需帶 Bearer JWT。使用代理或私有網路限制設備 WebSocket 和站點介面的可達範圍。
-- 本次計費更新沿用既有資料表。請先停止舊版服務，確認 `Transaction`、`User` 和 `LiveSettings` 使用 InnoDB，並對帳處理未結交易、同樁重複編號及可能已寫入 `StopTime` 卻未扣款的歷史資料，再啟用新版。既有已結算資料會視為已處理，歷史差異需另行對帳。
+- 既有站點上線前須在站點資料庫執行 [人工對帳稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)。可重複執行。新版空庫結構已包含該表。請確認 `Transaction`、`User`、`Admin`、`LiveSettings` 和 `ModbusReconciliationAudit` 使用 InnoDB。既有已結算資料會視為已處理，舊版可能漏扣或同樁重複編號的資料需另行核對。
 - `EVMS_ASSETS_PATH` 須指向服務可讀寫且跨重啟保留的本機磁碟或持久卷。更新或搬移服務時，請保留 `schemas/transaction_log/`、`schemas/modbus_settlement.sqlite3` 與尚在使用的 SQLite 日誌檔，並且連接對應的 MySQL 資料庫。SQLite 紀錄由程式自動建立，沿用現有 MySQL 結構。依單一後端 worker 的方式部署，並在啟動新版前停止舊版。
 - 佇列尚有待結資料時，該樁須先完成結算才能再次刷卡開單。服務啟動時，已停留在感應區的卡片需移開再感應。

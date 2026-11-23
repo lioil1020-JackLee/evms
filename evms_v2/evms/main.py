@@ -99,7 +99,7 @@ async def frontend_page():
 
 
 for route in ('/', '/login', '/auth_expired', '/user', '/card', '/tou', '/accounting',
-              '/history', '/account', '/account/change_password'):
+              '/history', '/modbus-reconciliation', '/account', '/account/change_password'):
     app.add_api_route(route, frontend_page, methods=['GET'], include_in_schema=False)
 
 

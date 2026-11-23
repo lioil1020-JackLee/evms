@@ -12,6 +12,7 @@
 | 資料存取 | [`public.py`](../evms_v2/evms/public.py) | MySQL 查詢、寫入與 TOU 資料轉換 |
 | 開單與結算 | [`transactions.py`](../evms_v2/evms/transactions.py) | 分配交易編號，依充電樁與交易編號鎖定並結算單筆交易 |
 | Modbus 停充恢復 | [`modbus_recovery.py`](../evms_v2/evms/modbus_recovery.py)、[`modbus_settlement.py`](../evms_v2/evms/modbus_settlement.py) | 驗證交易日誌、保存停充快照、重試結算及標記人工對帳 |
+| Modbus 人工對帳 | [`modbus_reconciliation.py`](../evms_v2/evms/modbus_reconciliation.py)、[`ModbusReconciliationPage.tsx`](../front/src/pages/main_page_children/ModbusReconciliationPage.tsx) | 待對帳及電表證據查閱、授權結案與操作紀錄 |
 
 啟動腳本使用 `evms.main:app`。`evms.main2:app` 沿用相同應用程式，供仍使用舊模組名稱的呼叫端匯入。
 
@@ -24,6 +25,7 @@
 5. 結算以 `ChargerId` 和 `TransactionId` 找到唯一 `Transaction` 記錄、鎖定記錄及會員列，將停止時間、總電量、費用及會員扣款一次提交。已填寫 `StopTime` 的交易視為已結算。OCPP 等提交成功才確認停止，重送時直接確認既有交易。遇到寫入失敗，OCPP 回傳 `InternalError` 供設備重送。
 6. Modbus 停充時先將標記為 `modbus_stop` 的最終電表讀值與累計費用寫入交易日誌並同步至磁碟，再將停充快照提交至本機 SQLite，最後嘗試 MySQL 結算。同一筆交易保留第一份快照。服務啟動及其後每 5 秒嘗試排空佇列，直接使用原停充數值。MySQL 完成結算或確認已有 `StopTime` 後，才移除待結記錄。
 7. 啟動時掃描槍口 `ConnectorId = 0` 的未結交易。已有 SQLite 快照的交易走原重試流程。其餘交易需有完整停充紀錄，且日誌的樁號、交易編號、帳號、卡號、開始時間、模式、累計電量及費用皆可核對，才重建快照並排入佇列。核對使用保存的會員倍率與分段費率，電表離線時也能重建。缺少停充證據、日誌截斷、欄位矛盾或交易身分不唯一時，會保留未結狀態並列入人工對帳。
+8. 人工結案驗證登入者仍有管理權限 9、交易已列入對帳、身分唯一，且會員帳號與查閱時一致。結案後端沿用交易列鎖，將結案欄位、選擇的餘額扣款及 `ModbusReconciliationAudit` 操作紀錄一次提交。重送會取得首次提交的操作紀錄。其他流程已結算的交易須另行核對。
 
 Modbus 停止時使用當時取得的最後一筆電表讀數，高字沿用既有格式中的低 8 位、低字使用 16 位，電度解析度為 0.01 kWh。若讀數下降，會記錄告警並保留先前最高讀數，等新讀數超過後再繼續累計。跨時段的單段電量以當次採樣時刻的費率計價。現場仍需確認實際電表字序、復歸及溢位行為。
 
@@ -39,6 +41,9 @@ OCPP 監控頁面透過 WebSocket 取得程序內的設備和交易狀態。部�
 | `POST /login` | OAuth2 表單登入，成功回傳 JWT |
 | `/administration/*` | 以登入權杖存取管理 API |
 | `GET /administration/modbusReconciliation` | 以登入權杖查詢仍未結算的 Modbus 人工對帳項目 |
+| `GET /administration/modbusReconciliation/{transaction_id}?charger_id=...` | 查閱交易、可讀的電表及費用紀錄與實際結案結果 |
+| `POST /administration/modbusReconciliation/{transaction_id}/resolve?charger_id=...` | 管理權限 9 確認結案，可選餘額扣款或只結案 |
+| `GET /administration/modbusReconciliation/history` | 查閱結案操作紀錄，每頁 30 筆，可傳入 `offset` |
 | `/ocpp/{charger_id}` | OCPP 1.6 設備 WebSocket |
 | `/liveStatus/*` | 即時狀態查詢及訂閱 |
 | `/manual/*` | 管理員登入後遠端啟停、重置或設定功率限制 |

@@ -11,8 +11,9 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import aiomysql
+from fastapi import HTTPException
 
-from evms import administration, no_ocpp, transactions
+from evms import administration, modbus_reconciliation, no_ocpp, transactions
 from evms.charger_handler import handler
 from evms.modbus_recovery import STOP_EVENT
 from evms.modbus_settlement import ModbusSettlementJournal
@@ -44,6 +45,8 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(no_ocpp, 'TRA_LOG_PATH', str(self.logs)))
         self.enterContext(patch.object(no_ocpp, 'stop_journal', self.journal))
         self.enterContext(patch.object(administration, 'stop_journal', self.journal))
+        self.enterContext(patch.object(modbus_reconciliation, 'stop_journal', self.journal))
+        self.enterContext(patch.object(modbus_reconciliation, 'TRA_LOG_PATH', str(self.logs)))
         schema = Path(__file__).resolve().parents[1] / 'db' / 'schema.sql'
         for statement in schema.read_text(encoding='utf-8').split(';'):
             if statement.strip():
@@ -85,6 +88,16 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def _balance(self):
         [(balance,)] = await self._execute('SELECT `Balance` FROM `User` WHERE `Account`=%s', ('qa-member',))
         return balance
+
+    @staticmethod
+    def _admin(username='qa-admin', permission=9):
+        return SimpleNamespace(state=SimpleNamespace(api_user=(username, permission)))
+
+    @staticmethod
+    def _resolution(**overrides):
+        fields = {'decision': 'debit', 'expected_account': 'qa-member', 'energy': '1.5', 'fee': '5.224',
+                  'note': 'Synthetic meter and collection checked', 'confirmed': True, **overrides}
+        return modbus_reconciliation.Resolution(**fields)
 
     async def _run_service_process(self, script, expected_exit=0):
         env = {
@@ -349,6 +362,100 @@ asyncio.run(run())
         self.assertEqual(await self._charge(missing_id, 'QA-MISSING'), (None, None, None))
         self.assertEqual(await self._charge(damaged_id, 'QA-DAMAGED'), (None, None, None))
         self.assertEqual(await self._balance(), 100)
+
+    async def test_concurrent_manual_debit_and_replay_write_one_audit_row(self):
+        transaction_id = await self._create(charger='QA-MODBUS', connector=0)
+        self.journal.mark_review('QA-MODBUS', transaction_id, 'missing_stop_evidence')
+        await self._execute('INSERT INTO `Admin` (`username`,`hashed_password`,`permission`) '
+                            'SELECT %s,`hashed_password`,9 FROM `Admin` WHERE `username`=%s', ('qa-second', 'qa-admin'))
+        first, second = await asyncio.gather(*(
+            modbus_reconciliation.resolve(self._admin(name), transaction_id, 'QA-MODBUS', self._resolution())
+            for name in ('qa-admin', 'qa-second')
+        ))
+        self.assertEqual(sorted([first['already_resolved'], second['already_resolved']]), [False, True])
+        self.assertEqual(first['resolution'], second['resolution'])
+        replay = await modbus_reconciliation.resolve(
+            self._admin(), transaction_id, 'QA-MODBUS', self._resolution(fee='99'),
+        )
+        self.assertTrue(replay['already_resolved'])
+        self.assertEqual(replay['resolution'], first['resolution'])
+        self.assertEqual(replay['resolution']['reason'], 'missing_stop_evidence')
+        self.assertAlmostEqual(float(replay['resolution']['debited_amount']), 5.224)
+        self.assertAlmostEqual(await self._balance(), 94.776, places=3)
+        history = await modbus_reconciliation.history(offset=0)
+        self.assertEqual(history['items'], [first['resolution']])
+        self.assertEqual(await administration.list_modbus_reconciliation(), [])
+
+    async def test_manual_record_only_checks_permission_and_reads_partial_meter_log(self):
+        charger = await self._modbus_charger('power:4')
+        transaction_id = charger.t_start['transaction_id']
+        self._set_meter(charger, 2 * 65536 + 50)
+        with patch.object(no_ocpp, 'get_utc_timestamp', return_value=charger.t_start['start_time'] + 1):
+            charger.log_t_info()
+        sample_time = charger.t_info['record_time']
+        log = self.logs / f'{transaction_id}_QA-MODBUS.log'
+        with log.open('a', encoding='utf-8') as stream:
+            stream.write('{"event":')
+        self.journal.mark_review('QA-MODBUS', transaction_id, 'incomplete_log')
+        staff = self._admin('qa-reader', 1)
+        detail = await modbus_reconciliation.detail(staff, transaction_id, 'QA-MODBUS')
+        self.assertFalse(detail['can_resolve'])
+        self.assertEqual(detail['evidence']['invalid_lines'], 1)
+        sample = detail['evidence']['samples'][-1]
+        self.assertEqual((sample['time'], sample['energy']), (sample_time, 1.0))
+        self.assertAlmostEqual(sample['fee'], 3.2, places=3)
+        decision = self._resolution(decision='record_only', sample_time=sample_time, note='Paid separately')
+        with self.assertRaises(HTTPException) as denied:
+            await modbus_reconciliation.resolve(staff, transaction_id, 'QA-MODBUS', decision)
+        self.assertEqual(denied.exception.status_code, 403)
+        await self._execute('UPDATE `Admin` SET `permission`=1 WHERE `username`=%s', ('qa-admin',))
+        with self.assertRaises(HTTPException) as revoked:
+            await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS', decision)
+        self.assertEqual(revoked.exception.status_code, 403)
+        await self._execute('UPDATE `Admin` SET `permission`=9 WHERE `username`=%s', ('qa-admin',))
+        with patch.object(modbus_reconciliation, 'get_utc_timestamp', return_value=sample_time + 10):
+            result = await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS', decision)
+        self.assertEqual(result['resolution']['debited_amount'], 0)
+        self.assertEqual(result['resolution']['stop_time'], sample_time)
+        self.assertEqual(await self._balance(), 100)
+
+    async def test_manual_audit_failure_rolls_back_debit_and_transaction(self):
+        transaction_id = await self._create(charger='QA-MODBUS', connector=0)
+        self.journal.mark_review('QA-MODBUS', transaction_id, 'missing_log')
+        await self._execute("CREATE TRIGGER reject_test_audit BEFORE INSERT ON `ModbusReconciliationAudit` FOR EACH ROW "
+                            "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Synthetic audit failure'")
+        with self.assertRaises(aiomysql.MySQLError):
+            await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS', self._resolution())
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
+        self.assertEqual(await self._balance(), 100)
+        self.assertEqual((await modbus_reconciliation.history(offset=0))['items'], [])
+
+    async def test_manual_close_rejects_unmarked_or_previously_closed_transactions(self):
+        transaction_id = await self._create(charger='QA-MODBUS', connector=0)
+        with self.assertRaises(HTTPException) as unmarked:
+            await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS', self._resolution())
+        self.assertEqual(unmarked.exception.status_code, 404)
+        self.journal.mark_review('QA-MODBUS', transaction_id, 'missing_log')
+        with self.assertRaises(HTTPException) as changed:
+            await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS',
+                                                self._resolution(expected_account='wrong-member'))
+        self.assertEqual(changed.exception.status_code, 409)
+        self.assertTrue(await self._settle(transaction_id, charger='QA-MODBUS'))
+        with self.assertRaises(HTTPException) as closed:
+            await modbus_reconciliation.resolve(self._admin(), transaction_id, 'QA-MODBUS', self._resolution())
+        self.assertEqual(closed.exception.status_code, 409)
+        self.assertEqual(await self._balance(), 94.75)
+        self.assertEqual((await modbus_reconciliation.history(offset=0))['items'], [])
+
+    async def test_manual_audit_migration_can_be_reapplied_to_existing_database(self):
+        transaction_id = await self._create(charger='QA-MODBUS', connector=0)
+        await self._execute('DROP TABLE `ModbusReconciliationAudit`')
+        migration = Path(__file__).resolve().parents[1] / 'db/migrations/001_modbus_reconciliation.sql'
+        statement = migration.read_text(encoding='utf-8')
+        await self._execute(statement)
+        await self._execute(statement)
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
+        self.assertEqual((await modbus_reconciliation.history(offset=0))['items'], [])
 
     async def test_ocpp_start_reconnect_and_concurrent_stop_use_the_same_transaction(self):
         await self._execute(
