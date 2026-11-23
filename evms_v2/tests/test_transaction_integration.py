@@ -2,9 +2,11 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -13,7 +15,7 @@ from uuid import uuid4
 import aiomysql
 from fastapi import HTTPException
 
-from evms import administration, modbus_reconciliation, no_ocpp, transactions
+from evms import administration, backup, modbus_reconciliation, no_ocpp, transactions
 from evms.charger_handler import handler
 from evms.modbus_recovery import STOP_EVENT
 from evms.modbus_settlement import ModbusSettlementJournal
@@ -31,11 +33,7 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
             'user': os.getenv('EVMS_TEST_DB_USER', 'root'),
             'password': os.getenv('EVMS_TEST_DB_PASSWORD', ''),
         }
-        self.database = 'evms_test_' + uuid4().hex
-        async with aiomysql.connect(**self.server) as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute(f'CREATE DATABASE `{self.database}` CHARACTER SET utf8mb4')
-        self.addAsyncCleanup(self._drop_database)
+        self.database = await self._new_database()
         self.enterContext(patch.dict(transactions.SQL_DB, {**self.server, 'db': self.database}, clear=True))
         self.assets = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.logs = self.assets / 'schemas' / 'transaction_log'
@@ -57,10 +55,18 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
             'VALUES (%s,%s,%s,%s,%s,%s)', ('qa-member', 'ABCDEF01', 'Test Member', 100, 0.8, 1),
         )
 
-    async def _drop_database(self):
+    async def _new_database(self):
+        name = 'evms_test_' + uuid4().hex
         async with aiomysql.connect(**self.server) as connection:
             async with connection.cursor() as cursor:
-                await cursor.execute(f'DROP DATABASE `{self.database}`')
+                await cursor.execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4')
+        self.addAsyncCleanup(self._drop_database, name)
+        return name
+
+    async def _drop_database(self, name):
+        async with aiomysql.connect(**self.server) as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(f'DROP DATABASE `{name}`')
 
     async def _execute(self, sql, values=None):
         async with aiomysql.connect(**transactions.SQL_DB) as connection:
@@ -69,6 +75,39 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 result = await cursor.fetchall()
             await connection.commit()
         return result
+
+    async def _snapshot_database(self):
+        snapshot = {}
+        for (name,) in await self._execute('SHOW TABLES'):
+            identifier = '`' + name.replace('`', '``') + '`'
+            [(_, definition)] = await self._execute(f'SHOW CREATE TABLE {identifier}')
+            rows = await self._execute(f'SELECT * FROM {identifier}')
+            snapshot[name.casefold()] = (definition, Counter(rows))
+        return snapshot
+
+    async def _restore_backup(self, path, *, require_audit=False):
+        client = shutil.which('mariadb') or shutil.which('mysql')
+        self.assertIsNotNone(client, 'Install a MariaDB or MySQL command-line client for restore tests')
+
+        copy_dir = self.assets / (path.stem + '-restore')
+        copy_dir.mkdir()
+        copy = copy_dir / path.name
+        shutil.copy2(path, copy)
+        shutil.copy2(backup.manifest_path(path), backup.manifest_path(copy))
+        backup.verify_backup(copy, require_audit=require_audit)
+
+        name = await self._new_database()
+        with copy.open('rb') as dump:
+            process = await asyncio.create_subprocess_exec(
+                client, '--no-defaults', '--protocol=TCP', '--host=127.0.0.1',
+                f'--port={self.server["port"]}', f'--user={self.server["user"]}',
+                '--default-character-set=utf8mb4', '--binary-mode', f'--database={name}',
+                stdin=dump, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, 'MYSQL_PWD': self.server['password']},
+            )
+            _, errors = await process.communicate()
+        self.assertEqual(process.returncode, 0, errors.decode(errors='replace'))
+        return name
 
     async def _create(self, charger='QA-1', connector=1):
         return await create_transaction(
@@ -456,6 +495,63 @@ asyncio.run(run())
         await self._execute(statement)
         self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
         self.assertEqual((await modbus_reconciliation.history(offset=0))['items'], [])
+
+    async def test_backup_and_migration_preserve_history_and_prevent_a_second_debit_after_restore(self):
+        closed = await self._create(charger='QA-LEGACY', connector=0)
+        self.assertTrue(await self._settle(closed, charger='QA-LEGACY', fee=2.5))
+        charger = 'QA-MODBUS'
+        pending = await self._create(charger=charger, connector=0)
+        self.journal.mark_review(charger, pending, 'missing_log')
+        await self._execute('DROP TABLE `ModbusReconciliationAudit`')
+        before = await self._snapshot_database()
+        self.assertEqual(set(before), backup.CORE_TABLES)
+        self.assertEqual(await self._charge(pending, charger), (None, None, None))
+        baseline_balance = await self._balance()
+
+        backup_dir = self.assets / 'sql_backup'
+        db = {**self.server, 'db': self.database}
+        executable = backup.SQL_DUMP_EXECUTABLE or shutil.which('mariadb-dump') or shutil.which('mysqldump')
+        before_dump = await asyncio.to_thread(backup.create_backup, backup_dir, db_settings=db, executable=executable)
+        verified = backup.verify_backup(before_dump)
+        with self.assertRaises(backup.BackupError):
+            await asyncio.to_thread(backup.create_backup, backup_dir,
+                                    db_settings={**db, 'user': 'missing_' + uuid4().hex}, executable=executable)
+        self.assertEqual(list(backup_dir.rglob('*.sql')), [before_dump])
+        self.assertEqual(backup.verify_backup(before_dump), verified)
+
+        rollback_db = await self._restore_backup(before_dump)
+        with patch.dict(transactions.SQL_DB, db=rollback_db):
+            self.assertEqual(await self._snapshot_database(), before)
+
+        migration = Path(__file__).resolve().parents[1] / 'db/migrations/001_modbus_reconciliation.sql'
+        for _ in range(2):
+            await self._execute(migration.read_text(encoding='utf-8'))
+            migrated = await self._snapshot_database()
+            audit_definition, audit_rows = migrated.pop('modbusreconciliationaudit')
+            self.assertIn('ENGINE=InnoDB', audit_definition)
+            self.assertFalse(audit_rows)
+            self.assertEqual(migrated, before)
+
+        results = await asyncio.gather(*(
+            modbus_reconciliation.resolve(self._admin(), pending, charger, self._resolution())
+            for _ in range(2)
+        ))
+        self.assertEqual(sorted(item['already_resolved'] for item in results), [False, True])
+        resolution = results[0]['resolution']
+        self.assertEqual(results[1]['resolution'], resolution)
+        self.assertAlmostEqual(float(resolution['debited_amount']), 5.224, places=3)
+        self.assertAlmostEqual(await self._balance(), baseline_balance - 5.224, places=3)
+        self.assertEqual((await modbus_reconciliation.history(offset=0))['items'], [resolution])
+
+        after = await self._snapshot_database()
+        after_dump = await asyncio.to_thread(backup.create_backup, backup_dir, db_settings=db, executable=executable)
+        restored_db = await self._restore_backup(after_dump, require_audit=True)
+        empty_journal = ModbusSettlementJournal(self.assets / 'restored.sqlite3')
+        with patch.dict(transactions.SQL_DB, db=restored_db), patch.object(modbus_reconciliation, 'stop_journal', empty_journal):
+            self.assertEqual(await self._snapshot_database(), after)
+            replay = await modbus_reconciliation.resolve(self._admin(), pending, charger, self._resolution(fee='99'))
+            self.assertEqual(replay, {'already_resolved': True, 'resolution': resolution})
+            self.assertEqual(await self._snapshot_database(), after)
 
     async def test_ocpp_start_reconnect_and_concurrent_stop_use_the_same_transaction(self):
         await self._execute(

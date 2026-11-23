@@ -1,0 +1,48 @@
+name: EVMS CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  billing-and-restore:
+    name: Backup, migration, and billing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: evms-ci-only
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Python dependencies and MariaDB client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mariadb-client
+          python -m pip install -r evms_v2/requirements.txt
+      - name: Test backup, restore, migration, and billing
+        working-directory: evms_v2
+        env:
+          EVMS_TEST_DB_PORT: ${{ job.services.mariadb.ports['3306'] }}
+          EVMS_TEST_DB_USER: root
+          EVMS_TEST_DB_PASSWORD: evms-ci-only
+          EVMS_SQL_BACKUP_ENABLED: 'false'
+          EVMS_LINE_SERVICE: 'false'
+        run: |
+          : "${EVMS_TEST_DB_PORT:?MariaDB service port was not assigned}"
+          python -m unittest discover -s tests -v
