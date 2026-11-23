@@ -1,8 +1,12 @@
 from dataclasses import dataclass
+from aiomysql import MySQLError
 from fastapi import WebSocket
 from ..public import Link_MySQL,  LOGGER_STYLES, Tou_Toolbox
 from ..public import formatted_to_struct, get_utc_timestamp, camel_to_snake, get_utc_formated, formatted_to_timestamp, get_utc_formatted_tomorrow
 from ..settings import SQL_DB, TRA_LOG_PATH, DEFAULT_TOU, LINE_SERVICE
+from ..transactions import (
+    TransactionError, create_transaction, open_transaction_id, settle_transaction, transaction_is_settled,
+)
 from typing import Any
 from .tariff import get_tou_rate
 
@@ -65,7 +69,8 @@ class Ocpp_v16:
         self.websocket = websocket
         self._tou_table: dict = {}
         self.current_transaction: dict = {}
-        self._next_tranaction: int = 0
+        self._start_requests = {}
+        self._stop_notification = None
         self.demand_control:bool = demand_control
         self._rated_power:float = 0
 
@@ -107,85 +112,47 @@ class Ocpp_v16:
             }
         )
 
-    def _get_transaction_id(self, connector_id: int):
-        t_id = self._next_tranaction
-        charger_no = self.charger_info.charger_no
+    async def _load_tariff(self):
+        profiles = await my_sql.link_and_exec(
+            'SELECT t.* FROM `Tou` t JOIN `LiveSettings` s ON s.`Tou` = t.`ProfileName` '
+            'WHERE s.`Name` = %s', params=('Default',),
+        )
+        self._tou_table = tou_tool.from_sql_to_tou(profiles[0]) if profiles else DEFAULT_TOU
 
-        return (t_id*1000) + charger_no*10 + connector_id
-
-    async def _get_basic_setting(self, recover = False):
+    def _get_rate(self, mode, charger_time):
+        kind, _, price = mode.partition(':')
+        if kind != 'power':
+            return 'N/A', 0
         try:
-            await my_sql.connect()
-            sql = "SELECT `ChargedAmount` FROM LiveSettings WHERE `Name` LIKE 'Default';"
-            sql_result = await my_sql.exec(sql)
-            self._next_tranaction = sql_result[0]['ChargedAmount'] + 1
-            if recover == False:
-                sql = "UPDATE LiveSettings SET `ChargedAmount`=`ChargedAmount`+'1' WHERE `Name` LIKE 'Default';"
-                await my_sql.exec(sql, commit = True)
-            sql = "SET @tou_table_name := (SELECT `Tou` FROM LiveSettings WHERE `Name` LIKE 'Default');"
-            await my_sql.exec(sql)
-            sql = "SELECT * FROM Tou WHERE `ProfileName` LIKE @tou_table_name;"
-            sql_result = await my_sql.exec(sql)
-            await my_sql.disconnect()
-            tou_table = tou_tool.from_sql_to_tou(sql_result[0])
-            self._tou_table = tou_table
-        except:
-            self._tou_table = DEFAULT_TOU
+            return 'fix', float(price)
+        except ValueError:
+            current_time = formatted_to_struct(charger_time) + timedelta(hours=8)
+            return get_tou_rate(self._tou_table, current_time)
 
-    async def _get_tou(self, charger_time: str):
-        current_time = formatted_to_struct(charger_time) + timedelta(hours=8)
-        return get_tou_rate(self._tou_table, current_time)
-
-    def _update_transaction_info(self, ocpp_function: str, tou_price: float):
-        # Global
+    def _updated_transaction_info(self, transaction_info, meter_kwh, meter_kw, tou_price):
         current_time = get_utc_timestamp()
-        meter_kwh: float = 0
-        meter_kw: int = 0
+        elapsed = max(0, current_time - transaction_info['start_time'])
+        # A reordered or regressed reading must not undo a previously billed sample.
+        meter_kwh = max(meter_kwh, transaction_info['meter_value'])
+        period_energy = meter_kwh - transaction_info['meter_value']
+        pricing_rate = transaction_info['current_user']['pricing_rate']
+        fee = transaction_info['charge_fee'] + period_energy * tou_price * pricing_rate
+        mode, _, price = transaction_info['mode'].partition(':')
+        if mode == 'time':
+            fee = (elapsed // 60) * float(price)
+        return {
+            **transaction_info,
+            'charged_energy': meter_kwh - transaction_info['meter_start'],
+            'charge_fee': fee,
+            'elpsed_time': elapsed,
+            'meter_value': meter_kwh,
+            'charging_power': meter_kw,
+            'last_update': current_time,
+        }
 
-        # 從訊息讀入
-        if ocpp_function == 'meter_values':
-            meter_kwh = self._handled_msg['meter_kwh']
-            meter_kw = self._handled_msg['meter_kw']
-        elif ocpp_function == 'stop_transaction':
-            meter_kwh = self._handled_msg['meter_stop']
-            meter_kw = 0
-
-        transaction_id = self._handled_msg['transaction_id']
+    def _transaction_logging(self, transaction_id, charger_time, tou_price, tou_name, transaction_info, *, starting=False):
         connector_id = transaction_id % 10
-        connector = f'c{connector_id}'
-
-        # 從transaction info讀回
-        meter_start = self.charger_info.transaction_info[connector]['meter_start']
-        start_time = self.charger_info.transaction_info[connector]['start_time']
-        last_meter_kwh = self.charger_info.transaction_info[connector]['meter_value']
-        last_charge_fee = self.charger_info.transaction_info[connector]['charge_fee']
-        pricing_rate = self.charger_info.transaction_info[connector]['current_user']['pricing_rate']
-        mode: str = self.charger_info.transaction_info[connector]['mode']
-        # 計算
-        elpsed_time = current_time - start_time
-        charged_energy = meter_kwh - meter_start
-        # 計費
-        # tou_price, tou_name = get_tou() #時間電價每度電
-        period_energy = meter_kwh - last_meter_kwh
-        period_fee = period_energy * tou_price * pricing_rate
-        chargee_fee = last_charge_fee + period_fee
-        if 'time' in mode:
-            _, _, price = mode.partition(':')
-            chargee_fee = (elpsed_time//60) * float(price)
-
-        # 更新transaction info
-        self.charger_info.transaction_info[connector]['charged_energy'] = charged_energy
-        self.charger_info.transaction_info[connector]['charge_fee'] = chargee_fee
-        self.charger_info.transaction_info[connector]['elpsed_time'] = elpsed_time
-        self.charger_info.transaction_info[connector]['meter_value'] = meter_kwh
-        self.charger_info.transaction_info[connector]['charging_power'] = meter_kw
-        self.charger_info.transaction_info[connector]['last_update'] = current_time
-
-    def _transaction_logging(self, transaction_id:int, charger_time: str, tou_price: float, tou_name: str, ocpp_function: str = ''):
-        connector_id = transaction_id % 10
-        connector = f'c{connector_id}'
         charger_id = self.charger_info.charger_id
-        transaction_info = self.charger_info.transaction_info[connector]
         current_user = transaction_info['current_user']
         log_string: str = ''
 
@@ -203,17 +170,17 @@ class Ocpp_v16:
         }
         log_string = json.dumps(log, ensure_ascii=False) + '\n'
 
-        if ocpp_function == 'start_transaction':
+        if starting:
             log0 = {
                 'transaction_id': transaction_id,
                 'charger_id': charger_id,
                 'connector_id': connector_id,
                 'alias': self.charger_info.alias,
                 'ip_addr': self.charger_info.ip_addr,
-                'connector_id': connector_id,
                 'current_user': current_user,
                 'start_time': transaction_info['start_time'],
                 'meter_start': transaction_info['meter_start'],
+                'charger_start_time': charger_time,
                 'mode': transaction_info['mode']
             }
             log_string = json.dumps(log0, ensure_ascii=False) + '\n' + log_string
@@ -221,20 +188,27 @@ class Ocpp_v16:
 
         file_name = f'{TRA_LOG_PATH}/{transaction_id}_{charger_id}.log'
 
-        with open(file_name, mode = 'a', encoding = 'utf-8') as log_file:
-            log_file.write(log_string)
+        try:
+            with open(file_name, mode='a', encoding='utf-8') as log_file:
+                log_file.write(log_string)
+        except OSError:
+            logger.exception('Could not write OCPP transaction log %s', file_name)
 
-    async def _server_crash_recover(self, transaction_id):
-        await self._get_basic_setting(recover=True)
-        transaction_id = self._handled_msg['transaction_id']
-        connector = f'c{transaction_id%10}'
+    def _read_transaction_log(self, transaction_id):
         charger_id = self.charger_info.charger_id
         file_name = f'{TRA_LOG_PATH}/{transaction_id}_{charger_id}.log'
         with open(file_name, mode = 'r', encoding= 'utf-8') as fr:
             recovery_data = [json.loads(line.rstrip('\n')) for line in fr.readlines()]
         first_data = recovery_data[0]
         last_data = recovery_data[-1]
-        recovered_transaction_info = {
+        if first_data['transaction_id'] != transaction_id or first_data['charger_id'] != charger_id:
+            raise TransactionError(f'Mismatched recovery log for transaction {transaction_id}')
+        return first_data, last_data
+
+    async def _recover_transaction(self, transaction_id):
+        await self._load_tariff()
+        first_data, last_data = self._read_transaction_log(transaction_id)
+        return {
             'transaction_id': transaction_id,
             'charged_energy': last_data['charged_energy'],
             'charge_fee': last_data['charge_fee'],
@@ -248,7 +222,6 @@ class Ocpp_v16:
             # 'demand': last_data['demand'],
             'mode': first_data['mode']
         }
-        self.charger_info.transaction_info[connector] = recovered_transaction_info
 
     async def on_handler(self, ocpp_msg: list):
         ocpp_msgid = ocpp_msg[1]
@@ -259,8 +232,13 @@ class Ocpp_v16:
             return response
 
         self._handled_msg = getattr(self._msg_handler, self._ocpp_function)(recv_msg=ocpp_msg)
-        await getattr(self, f'_on_{self._ocpp_function}')()
-        response = [3, ocpp_msgid, self.response_payload]
+        try:
+            await getattr(self, f'_on_{self._ocpp_function}')()
+        except (TransactionError, MySQLError) as error:
+            logger.warning('%s: %s', self.charger_info.charger_id, error)
+            response = [4, ocpp_msgid, 'InternalError', 'Transaction operation failed', {}]
+        else:
+            response = [3, ocpp_msgid, self.response_payload]
         await self.websocket.send_json(response)
 
         return response
@@ -317,8 +295,6 @@ class Ocpp_v16:
         #     'id_tag': str
         # }
         auth = 'Invalid'
-        print(len(self._waiting))
-        print(self._waiting)
         try:
             charger_id = self.charger_info.charger_id
             id_tag = self._handled_msg['id_tag']
@@ -326,7 +302,6 @@ class Ocpp_v16:
             if len(self._waiting) == 0: #沒人在等待充電
                 sql = my_sql.get_sql_of_query(target = ['Exclusive'], table = 'Charger', like = {'ChargerId': charger_id})
                 sql_result = await my_sql.link_and_exec(sql)
-                print(sql_result)
                 exclusive = sql_result[0]['Exclusive']
 
                 sql = my_sql.get_sql_of_query(target = ['Account', 'Balance', 'Deactive', 'LineUid', 'Name', 'PricingRate'], table = 'User', like = {'CardId': f'{id_tag}'})
@@ -357,81 +332,134 @@ class Ocpp_v16:
         self.response_payload = {"idTagInfo": {"status": auth}}
 
     async def _on_start_transaction(self):
-        # self._handled_msg = {
-        #     'connector_id': int,
-        #     'id_tag': str,
-        #     'meter_start': int,
-        #     'timestamp': str
-        # }
-        sql = my_sql.get_sql_of_query(target = ['RatedPower', 'Mode'], table = 'Charger', like = {'ChargerId': self.charger_info.charger_id})
-        sql_result = await my_sql.link_and_exec(sql)
-        rated_power = sql_result[0]['RatedPower'] / 1000
-        mode = sql_result[0]['Mode']
+        self._new_start = False
+        connector_id = self._handled_msg['connector_id']
+        connector = f'c{connector_id}'
+        meter_start = self._handled_msg['meter_start']
+        card_id = self._handled_msg['id_tag']
+        charger_time = self._handled_msg['timestamp']
+        request = (card_id, charger_time, meter_start)
+        previous = self._start_requests.get(connector)
+        if previous and previous[0] == request:
+            self.response_payload = {'transactionId': previous[1], 'idTagInfo': {'status': 'Accepted'}}
+            return
 
-        # Global
-        await self._get_basic_setting()
-        current_time = get_utc_timestamp()
-        connector = f"c{self._handled_msg.get('connector_id')}"
-        transaction_id = self._get_transaction_id(self._handled_msg['connector_id'])
-        meter_kwh = self._handled_msg['meter_start']
+        charger_id = self.charger_info.charger_id
+        if connector in self.charger_info.transaction_info:
+            active_id = await open_transaction_id(charger_id, connector_id)
+            if active_id is not None:
+                try:
+                    first, _ = self._read_transaction_log(active_id)
+                    original = (first['current_user']['id_tag'], first['charger_start_time'], first['meter_start'])
+                except (OSError, KeyError, ValueError, IndexError) as error:
+                    raise TransactionError(f'Unable to confirm replay of open transaction {active_id}') from error
+                if original != request:
+                    raise TransactionError(f'Unsettled transaction {active_id} on connector {connector_id}')
+                self._start_requests[connector] = (request, active_id)
+                self.response_payload = {'transactionId': active_id, 'idTagInfo': {'status': 'Accepted'}}
+                return
+
+        user = self._waiting
+        if connector not in self.charger_info.transaction_info or user.get('id_tag') != card_id:
+            self.response_payload = {'transactionId': 0, 'idTagInfo': {'status': 'Invalid'}}
+            return
+
+        settings = await my_sql.link_and_exec('SELECT `Mode` FROM `Charger` WHERE `ChargerId` = %s',
+                                              params=(charger_id,))
+        if not settings:
+            raise TransactionError(f'Missing charger {charger_id}')
+        mode = settings[0]['Mode']
+        kind, _, price = mode.partition(':')
+        try:
+            formatted_to_struct(charger_time)
+            fee = int(price) if kind == 'once' else 0.0
+        except ValueError as error:
+            raise TransactionError('Invalid OCPP start time or fee') from error
+        if kind == 'power':
+            await self._load_tariff()
+        start_time = get_utc_timestamp()
+        transaction_id = await create_transaction(
+            charger_id=charger_id, alias=self.charger_info.alias, connector_id=connector_id,
+            id_suffix=self.charger_info.charger_no * 10 + connector_id, account=user['account'],
+            card_id=card_id, user_name=user['name'], start_time=start_time, mode=mode,
+        )
         transaction_info = {
+            **self._default_transaction_info,
             'transaction_id': transaction_id,
-            'charged_energy': 0.0,
-            'charge_fee': 0.0,
-            'start_time': current_time,
-            'elpsed_time': 0,
-            'meter_start': meter_kwh,
-            'meter_value': meter_kwh,
-            'charging_power': 0.0,
-            'last_update': current_time,
-            'current_user': self._waiting,
-            # 'demand': {'rated': rated_power, 'limited': rated_power, 'request': rated_power, "queue": 999},
-            'mode': mode
+            'charge_fee': fee,
+            'start_time': start_time,
+            'last_update': start_time,
+            'meter_start': meter_start,
+            'meter_value': meter_start,
+            'current_user': user,
+            'mode': mode,
         }
         self._waiting = {}
         self.charger_info.transaction_info[connector] = transaction_info
-        self.response_payload = {"transactionId": transaction_id, "idTagInfo": {"status": 'Accepted'}}
+        self._start_requests[connector] = (request, transaction_id)
+        self._new_start = True
+        self._transaction_logging(transaction_id, charger_time, 0, 'N/A', transaction_info, starting=True)
+        self.current_transaction[transaction_id] = {
+            'charger_id': charger_id,
+            'rated': self._rated_power,
+            'limit_req': self._rated_power,
+            'limit_now': self._rated_power,
+            'queue': 999,
+        }
+        self.response_payload = {'transactionId': transaction_id, 'idTagInfo': {'status': 'Accepted'}}
 
-
-    async def _on_meter_values(self): #####沒事情可做#####
-        # self._handled_msg = {
-        #     'connector_id': int,
-        #     'transaction_id': int,
-        #     'meter_kwh': int|float,
-        #     'meter_kw': int|float,
-        #     'meter_a': int|float,
-        #     'meter_v': int|float,
-        #     'timestamp': str
-        # }
-
-        # recovery from serverdown
+    async def _on_meter_values(self):
+        self._process_meter = False
         transaction_id = self._handled_msg['transaction_id']
         connector = f'c{self._handled_msg["connector_id"]}'
-        try:
-            if self.charger_info.transaction_info[connector]['transaction_id'] == 0:
-                await self._server_crash_recover(transaction_id = transaction_id)
-        except:
-            logger.warning('Fail To Recovery Charging State. Stopping Transaction.')
-            await self.websocket.send_json([2, 'fail-stop', 'RemoteStopTransaction', {"transactionId": transaction_id}])
+        transaction_info = self.charger_info.transaction_info[connector]
         self.response_payload = {}
+        if transaction_id <= 0:
+            return
+        if transaction_info['transaction_id'] == transaction_id:
+            self._process_meter = True
+        elif transaction_info['transaction_id'] == 0:
+            try:
+                if not await transaction_is_settled(self.charger_info.charger_id, transaction_id):
+                    self.charger_info.transaction_info[connector] = await self._recover_transaction(transaction_id)
+                    self._process_meter = True
+            except (TransactionError, OSError, ValueError, KeyError, IndexError):
+                logger.warning('Unable to recover OCPP transaction %s', transaction_id, exc_info=True)
+                await self.websocket.send_json([2, 'fail-stop', 'RemoteStopTransaction', {'transactionId': transaction_id}])
 
     async def _on_stop_transaction(self):
-        # self._handled_msg = {
-        #     'transaction_id': int,
-        #     'meter_stop': int,
-        #     'reason': str,
-        #     'timestamp': str
-        # }
+        self._stop_notification = None
         transaction_id = self._handled_msg['transaction_id']
-        connector = f'c{transaction_id%10}'
-        try:
-            if self.charger_info.transaction_info[connector]['transaction_id'] == 0:
-                await self._server_crash_recover(transaction_id = transaction_id)
-        except:
-            logger.warning('Fail To Recovery Charging State. Stopping Transaction.')
-            await self.websocket.send_json([2, 'fail-stop', 'RemoteStopTransaction', {"transactionId": transaction_id}])
+        charger_id = self.charger_info.charger_id
+        connector = f'c{transaction_id % 10}'
+        settled = await transaction_is_settled(charger_id, transaction_id)
+        if not settled:
+            transaction_info = self.charger_info.transaction_info.get(connector, {})
+            try:
+                if transaction_info.get('transaction_id') != transaction_id:
+                    transaction_info = await self._recover_transaction(transaction_id)
+                charger_time = self._handled_msg['timestamp']
+                formatted_to_struct(charger_time)
+                tou_name, tou_price = self._get_rate(transaction_info['mode'], charger_time)
+                final = self._updated_transaction_info(
+                    transaction_info, self._handled_msg['meter_stop'], 0, tou_price,
+                )
+            except (OSError, ValueError, KeyError, IndexError) as error:
+                raise TransactionError(f'Unable to calculate stop for transaction {transaction_id}') from error
 
-        self.response_payload = {"idTagInfo": {"status": 'Accepted'}}
+            if await settle_transaction(
+                charger_id=charger_id, transaction_id=transaction_id,
+                account=final['current_user']['account'], stop_time=final['last_update'],
+                energy=final['charged_energy'], fee=final['charge_fee'],
+            ):
+                self._transaction_logging(transaction_id, charger_time, tou_price, tou_name, final)
+                self._stop_notification = final
+
+        self.current_transaction.pop(transaction_id, None)
+        active = self.charger_info.transaction_info.get(connector)
+        if active and active['transaction_id'] == transaction_id:
+            self.charger_info.transaction_info[connector] = dict(self._default_transaction_info)
+        self.response_payload = {'idTagInfo': {'status': 'Accepted'}}
 
     async def after_handler(self):
         await getattr(self, f'_after_{self._ocpp_function}')()
@@ -479,7 +507,7 @@ class Ocpp_v16:
             last_status = self.charger_info.status[connector]
             idle_status = ['Available']
             if (self._handled_msg['status'] == 'Available') and (last_status not in idle_status):
-                self.charger_info.transaction_info[connector] =   self._default_transaction_info
+                self.charger_info.transaction_info[connector] = dict(self._default_transaction_info)
                 self._waiting = {}
 
             # 更新狀態
@@ -497,66 +525,13 @@ class Ocpp_v16:
         # }
         pass
 
-    async def _after_start_transaction(self): #####沒事可做#####
-        # self._handled_msg = {
-        #     'connector_id': int,
-        #     'id_tag': str,
-        #     'meter_start': int,
-        #     'timestamp': str
-        # }
-        ####LINE推要寫在這裡########
-        #  self._waiting = {
-        #                         'account': account,
-        #                         'name': sql_result[0]['Name'],
-        #                         'line_uid': sql_result[0]['LineUid'],
-        #                         'balance': balance,
-        #                         'id_tag': id_tag,
-        #                         'pricing_rate': sql_result[0]['PricingRate']
-        #                     }
-
+    async def _after_start_transaction(self):
+        if not self._new_start:
+            return
         connector = f"c{self._handled_msg['connector_id']}"
         transaction_info = self.charger_info.transaction_info[connector]
-        transaction_id = transaction_info['transaction_id']
         user_info = transaction_info['current_user']
-        mode:str = transaction_info['mode']
-        m_name, m_sep, m_price = mode.partition(':')
-        if 'once' in mode:
-            self.charger_info.transaction_info[connector]['charge_fee'] = int(m_price, base=10)
-
-        self._transaction_logging(
-            ocpp_function = 'start_transaction',
-            transaction_id = transaction_id,
-            charger_time = self._handled_msg['timestamp'],
-            tou_price = 0,
-            tou_name = 'N/A'
-        )
-
-        #Transaction SQL紀錄
-        insert_data = {
-            'TransactionId': transaction_id,
-            'ChargerId': self.charger_info.charger_id,
-            'ChargerAlias': self.charger_info.alias,
-            'ConnectorId': self._handled_msg['connector_id'],
-            'Account': user_info['account'],
-            'CardId': user_info['id_tag'],
-            'UserName': user_info['name'],
-            'StartTime': transaction_info['start_time'],
-            'Mode': mode
-        }
-        sql = my_sql.get_sql_of_insert(table = 'Transaction', data = insert_data)
-        await my_sql.link_and_exec(sql, commit = True)
-
-        # 新增充電狀態
-        self.current_transaction[transaction_id] = {
-            'charger_id': self.charger_info.charger_id,
-            'rated': self._rated_power,
-            'limit_req': self._rated_power,
-            'limit_now': self._rated_power,
-            "queue": 999
-        }
-        # if self.demand_control: #如果需要需量控制則先進入排隊後放行
-        #     await self.set_power_limit(transaction_id = transaction_id, power_limit=0)
-
+        m_name, _, m_price = transaction_info['mode'].partition(':')
         if LINE_SERVICE == True:
             translate = {'once': '計次收費', 'power': '計量收費', 'time': '以分計費', 'tou': '時間電價'}
             fee_mode = translate[m_name]
@@ -565,7 +540,7 @@ class Ocpp_v16:
             except:
                 fee_price = m_price
 
-            current_user = self.charger_info.transaction_info[connector]['current_user']
+            current_user = user_info
             try:
                 if 'line_uid' in current_user:
                     if current_user['line_uid'] != None:
@@ -581,113 +556,35 @@ class Ocpp_v16:
 
 
     async def _after_meter_values(self):
-        # self._handled_msg = {
-        #     'connector_id': int,
-        #     'transaction_id': int,
-        #     'meter_kwh': int|float,
-        #     'meter_kw': int|float,
-        #     'meter_a': int|float,
-        #     'meter_v': int|float,
-        #     'timestamp': str
-        # }
+        if not self._process_meter:
+            return
         transaction_id = self._handled_msg['transaction_id']
         connector = f"c{self._handled_msg['connector_id']}"
-        mode: str = self.charger_info.transaction_info[connector]['mode']
-        tou_name, tou_price = 'N/A', 0
-        if 'once' in mode:
-            tou_name, tou_price = 'N/A', 0
-        elif 'power' in mode:
-            _, _ , is_tou = mode.partition(':')
-
-            try:
-                fix_price = float(is_tou)
-                tou_name, tou_price = 'fix', fix_price
-            except:
-                tou_name, tou_price = await self._get_tou(self._handled_msg['timestamp'])
-
-
-        elif 'time' in mode:
-            tou_name, tou_price = 'N/A', 0
-
-        self._update_transaction_info('meter_values', tou_price)
-        self._transaction_logging(
-            transaction_id = self._handled_msg['transaction_id'],
-            charger_time = self._handled_msg['timestamp'],
-            tou_price = tou_price,
-            tou_name = tou_name
+        transaction_info = self.charger_info.transaction_info[connector]
+        charger_time = self._handled_msg['timestamp']
+        tou_name, tou_price = self._get_rate(transaction_info['mode'], charger_time)
+        updated = self._updated_transaction_info(
+            transaction_info, self._handled_msg['meter_kwh'], self._handled_msg['meter_kw'], tou_price,
         )
+        self.charger_info.transaction_info[connector] = updated
+        self._transaction_logging(transaction_id, charger_time, tou_price, tou_name, updated)
 
-        # 需量控制
-        if self.demand_control == True:
-            limit_req = self.current_transaction[transaction_id]['limit_req']
-            if limit_req != self.current_transaction[transaction_id]['limit_now']:
-                msg = await self.set_power_limit(transaction_id=transaction_id, power_limit = limit_req)
-
+        demand = self.current_transaction.get(transaction_id)
+        if self.demand_control and demand and demand['limit_req'] != demand['limit_now']:
+            await self.set_power_limit(transaction_id=transaction_id, power_limit=demand['limit_req'])
 
     async def _after_stop_transaction(self):
-        # self._handled_msg = {
-        #     'transaction_id': int,
-        #     'meter_stop': float,
-        #     'reason': str,
-        #     'timestamp': str
-        # }
-        connector_id = self._handled_msg['transaction_id'] % 10
-        connector = f'c{connector_id}'
-        mode: str = self.charger_info.transaction_info[connector]['mode']
-        tou_name, tou_price = 'N/A', 0
-        if 'once' in mode:
-            tou_name, tou_price = 'N/A', 0
-        elif 'power' in mode:
-            _, _ , is_tou = mode.partition(':')
-            try:
-                fix_price = float(is_tou)
-                tou_name, tou_price = 'fix', fix_price
-            except:
-                tou_name, tou_price = await self._get_tou(self._handled_msg['timestamp'])
-        elif 'time' in mode:
-            tou_name, tou_price = 'N/A', 0
-
-        self._update_transaction_info('stop_transaction', tou_price)
-        self._transaction_logging(
-            transaction_id = self._handled_msg['transaction_id'],
-            charger_time = self._handled_msg['timestamp'],
-            tou_price = tou_price,
-            tou_name = tou_name
-        )
-        # SQL紀錄
-        transaction_info = self.charger_info.transaction_info[connector]
-        transaction_id = self._handled_msg['transaction_id']
-        charger_id = self.charger_info.charger_id
-        update_data = {'StopTime': get_utc_timestamp(), 'TotalEnergy': transaction_info['charged_energy'], 'Fee': transaction_info['charge_fee']}
-        sql = my_sql.get_sql_of_update(table = 'Transaction', data = update_data, like = {'TransactionId': transaction_id, 'ChargerId': charger_id})
-        await my_sql.link_and_exec(sql, commit=True)
-
-        #扣錢
-        account = self.charger_info.transaction_info[connector]['current_user']['account']
-        fee = self.charger_info.transaction_info[connector]['charge_fee']
-        sql = my_sql.get_sql_of_fee_settle(price = fee, account = account)
-        await my_sql.link_and_exec(sql, commit=True)
-
-        if LINE_SERVICE == True:
-            current_user = self.charger_info.transaction_info[connector]['current_user']
-            charged_energy =  transaction_info['charged_energy']
-            try:
-                if 'line_uid' in current_user:
-                    if current_user['line_uid'] != None:
-                        if len(current_user['line_uid'])>0:
-                            line_uid = current_user['line_uid']
-                            l_msg  = f'親愛的 {current_user["name"]} 您好:\n'
-                            l_msg += f'已經停止您的車輛充電.\n'
-                            l_msg += f'此次充電度數為 {round(charged_energy, 4)} kwh,\n此次充電費用為 {round(fee, 2)}, \n'
-                            l_msg += f'感謝您的使用'
-
-                            send_line_message(line_uid, l_msg)
-            except:
-                pass
-
-        # 移除充電狀態
-        if transaction_id in self.current_transaction:
-            self.current_transaction.pop(transaction_id)
+        final = self._stop_notification
+        self._stop_notification = None
+        if LINE_SERVICE and final:
+            current_user = final['current_user']
+            line_uid = current_user.get('line_uid')
+            if line_uid:
+                message = (f'親愛的 {current_user["name"]} 您好:\n'
+                           '已經停止您的車輛充電。\n'
+                           f'此次充電度數為 {final["charged_energy"]:.4f} kWh，'
+                           f'費用為 {final["charge_fee"]:.2f} 元。')
+                send_line_message(line_uid, message)
 
     async def send_remote_start_transaction(self, account, connector_id):
         websocket = self.websocket

@@ -3,9 +3,12 @@ from fastapi_utilities import repeat_every
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.framer import ModbusRtuFramer
 from pymodbus.exceptions import ModbusIOException, ConnectionException
-import math, asyncio, json, logging, coloredlogs
+import asyncio, json, logging, coloredlogs
+
+from aiomysql import MySQLError
 from .public import Link_MySQL, get_utc_timestamp, Tou_Toolbox, LOGGER_STYLES
 from .settings import SQL_DB, TRA_LOG_PATH
+from .transactions import TransactionError, create_transaction, settle_transaction
 from .charger_handler.tariff import get_tou_rate
 from datetime import timedelta, datetime, timezone
 
@@ -25,6 +28,7 @@ class no_ocpp():
     def __init__(self, host: str, port: int, charger_id: str, rated_power: int, alias: str, charger_num: int, mode: str, dev_id: int):
         self.meter = {}
         self.card = '00000000'
+        self._last_card = self.card
         self.host = host
         self.port = port
         self.legal = False
@@ -35,6 +39,8 @@ class no_ocpp():
         self.t_info = {}
         self.t_start = {}
         self.charge_timer = 0
+        self._transaction_lock = asyncio.Lock()
+        self._pending_stop = False
 
         self.charger_id = charger_id
         self.rated_power = rated_power
@@ -50,10 +56,11 @@ class no_ocpp():
     async def init_connect(self):
         await self.client.connect()
 
-    def floor(self, num: float, dp: int):
-        return math.floor(num*(10**dp))/(10**dp)
     def f1_format(self, dword: list, unit: float):
-        return ((dword[1] and 0x00FF) * 65536 + dword[0]) * unit
+        low_word, high_word = dword
+        ticks = ((high_word & 0x00FF) << 16) | low_word
+        return ticks * unit
+
     def f5_format(self, raw_data: int):
         return True if raw_data%2 == 1 else False
 
@@ -66,10 +73,10 @@ class no_ocpp():
     def get_meter_value(self, raw_data: list):
         read_data = {}
         value_data = raw_data[16:]
-        read_data['total_energy'] = self.floor(self.f1_format(value_data[0:2], unit=0.01), 2)
-        read_data['voltage'] = self.floor(self.f1_format(value_data[2:4], unit=0.1), 1)
-        read_data['current'] = self.floor(self.f1_format(value_data[4:6], unit=0.001), 3)
-        read_data['power'] = self.floor(self.f1_format(value_data[6:8], unit=0.001), 3)
+        read_data['total_energy'] = round(self.f1_format(value_data[0:2], unit=0.01), 2)
+        read_data['voltage'] = round(self.f1_format(value_data[2:4], unit=0.1), 1)
+        read_data['current'] = round(self.f1_format(value_data[4:6], unit=0.001), 3)
+        read_data['power'] = round(self.f1_format(value_data[6:8], unit=0.001), 3)
         read_data['switch'] = self.f5_format(raw_data[3])
         return read_data
 
@@ -111,194 +118,179 @@ class no_ocpp():
             logger.error(f'{self.charger_id}: {str(ex)}')
 
     async def start_transaction(self, user):
-        logger.info(f'{self.charger_id} Start By {user}')
-        self.user_info = user
-        self.switch = True
-        t_id = 0
+        async with self._transaction_lock:
+            if self.t_start:
+                return
 
-        # SQL
-        try:
-            await my_sql.connect()
+            mode, _, price = self.mode.partition(':')
+            start_fee = float(price) * user['PricingRate'] if mode == 'once' else 0
+            if mode == 'power' and price == 'tou':
+                profiles = await my_sql.link_and_exec(
+                    'SELECT t.* FROM `Tou` t JOIN `LiveSettings` s ON s.`Tou` = t.`ProfileName` '
+                    'WHERE s.`Name` = %s', params=('Default',),
+                )
+                if not profiles:
+                    raise TransactionError('Missing Modbus TOU profile')
+                self.tou_table = tou_tool.from_sql_to_tou(profiles[0])
+            elif mode in {'power', 'time'}:
+                float(price)  # Reject malformed rates before energizing the relay.
 
-            sql = my_sql.get_sql_of_query(table = 'LiveSettings', target = ['ChargedAmount'], like = {'Name': 'Default'})
-            sql_result = await my_sql.exec(sql)
-            t_id = sql_result[0]['ChargedAmount'] * 1000 + self.charger_num
-            sql = "UPDATE LiveSettings SET `ChargedAmount`=`ChargedAmount`+'1' WHERE `Name` LIKE 'Default';"
-            await my_sql.exec(sql, commit = True)
-
-            new_data = {
-                'TransactionId': t_id,
-                'ChargerId': self.charger_id,
-                'ChargerAlias': self.alias,
-                'ConnectorId': 0,
-                'Account': self.user_info['Account'],
-                'CardId': self.user_info['CardId'],
-                'UserName': self.user_info['Name'],
-                'StartTime': get_utc_timestamp(),
-                'Mode': self.mode
+            start_time = get_utc_timestamp()
+            start_meter = self.meter['total_energy']
+            t_id = await create_transaction(
+                charger_id=self.charger_id, alias=self.alias, connector_id=0,
+                id_suffix=self.charger_num, account=user['Account'], card_id=user['CardId'],
+                user_name=user['Name'], start_time=start_time, mode=self.mode,
+            )
+            self.user_info = user
+            self.t_start = {
+                'transaction_id': t_id,
+                'charger_id': self.charger_id,
+                'connector_id': 0,
+                'alias': self.alias,
+                'ip_addr': self.host,
+                'current_user': {
+                    'account': user['Account'],
+                    'name': user['Name'],
+                    'line_uid': user['LineUid'],
+                    'balance': user['Balance'],
+                    'id_tag': user['CardId'],
+                    'pricing_rate': user['PricingRate'],
+                },
+                'start_time': start_time,
+                'meter_start': start_meter,
+                'mode': self.mode,
             }
-            sql = my_sql.get_sql_of_insert(table = 'Transaction', data = new_data)
-            await my_sql.exec(sql, commit = True)
+            self.t_info = {
+                'record_time': start_time,
+                'charging_power': 0.0,
+                'charged_energy': 0.0,
+                'charge_fee': start_fee,
+                'meter_value': start_meter,
+                'elpsed_time': 0,
+                'tou_price': 0,
+                'tou_name': 'N/A',
+                'last_update': start_time,
+            }
+            self.low_power = 0
+            self._write_samples(self.t_start, self.t_info)
+            self.switch = True
+            logger.info('%s started transaction %s', self.charger_id, t_id)
 
-            if 'tou' in self.mode:
-                sql = "SET @tou_table_name := (SELECT `Tou` FROM LiveSettings WHERE `Name` LIKE 'Default');"
-                await my_sql.exec(sql)
-                sql = "SELECT * FROM Tou WHERE `ProfileName` LIKE @tou_table_name;"
-                sql_result = await my_sql.exec(sql)
-                await my_sql.disconnect()
-                tou_table = tou_tool.from_sql_to_tou(sql_result[0])
-                self.tou_table = tou_table
-            await my_sql.disconnect()
-        except Exception as ex:
-            logger.error(f'{self.charger_id}: {str(ex)}')
-
-        self.t_start = {
-            "transaction_id": t_id,
-            "charger_id": self.charger_id,
-            "connector_id": 0,
-            "alias": self.alias,
-            "ip_addr": self.host,
-            "current_user": {
-                "account": self.user_info['Account'],
-                "name": self.user_info['Name'],
-                "line_uid": self.user_info['LineUid'],
-                "balance": self.user_info['Balance'],
-                "id_tag": self.user_info['CardId'],
-                "pricing_rate": self.user_info['PricingRate']
-            },
-            "start_time": get_utc_timestamp(),
-            "meter_start": self.meter['total_energy'],
-            "mode": self.mode
-        }
-        mode, _, price = self.t_start['mode'].partition(':')
-        if mode == 'once':
-            fee = float(price) * self.user_info['PricingRate']
-        else:
-            fee = 0
-
-        self.t_info = {
-            "record_time": get_utc_timestamp(),
-            "charging_power": 0.0,
-            "charged_energy": 0.0,
-            "charge_fee": fee,
-            "meter_value": self.meter['total_energy'],
-            "elpsed_time": 0,
-            "tou_price": 0,
-            "tou_name": "N/A",
-            "last_update": get_utc_timestamp()
-        }
-
-        file_name = f'{TRA_LOG_PATH}/{t_id}_{self.charger_id}.log'
-        with open(file_name, mode = 'a', encoding = 'utf-8') as fw:
-            fw.write(json.dumps(obj=self.t_start, ensure_ascii=False)+'\n')
-            fw.write(json.dumps(obj=self.t_info, ensure_ascii=False)+'\n')
+    def _write_samples(self, *samples):
+        file_name = f"{TRA_LOG_PATH}/{self.t_start['transaction_id']}_{self.charger_id}.log"
+        try:
+            with open(file_name, mode='a', encoding='utf-8') as log:
+                log.write(''.join(json.dumps(sample, ensure_ascii=False) + '\n' for sample in samples))
+        except OSError:
+            logger.exception('Could not write Modbus transaction log %s', file_name)
 
     def get_tou(self):
         return get_tou_rate(self.tou_table, datetime.now(timezone(timedelta(hours=8))))
 
     def log_t_info(self):
         last_meter = self.t_info['meter_value']
-        charged_energy = self.meter['total_energy'] - last_meter
-        elpsed_time = get_utc_timestamp() - self.t_start['start_time']
+        reading = self.meter['total_energy']
+        if reading < last_meter:
+            logger.warning('%s meter regressed from %s to %s', self.charger_id, last_meter, reading)
+        meter = max(last_meter, reading)
+        period_energy = round(meter - last_meter, 2)
+        now = get_utc_timestamp()
+        elapsed = max(0, now - self.t_start['start_time'])
         mode, _, price = self.t_start['mode'].partition(':')
         tou_price = 0
         tou_name = 'N/A'
-        charge_fee = 0
+        charge_fee = self.t_info['charge_fee']
         pricing_rate = self.user_info['PricingRate']
 
-        if mode == 'once':
-            charge_fee = self.t_info['charge_fee']
-        elif mode == 'time':
-            fee_rate = float(price)
-            charge_fee = (elpsed_time / 60) * fee_rate * pricing_rate
+        if mode == 'time':
+            charge_fee = (elapsed / 60) * float(price) * pricing_rate
         elif mode == 'power':
             if price == 'tou':
                 tou_name, tou_price = self.get_tou()
                 fee_rate = tou_price
-                charge_fee = charged_energy * fee_rate * pricing_rate
             else:
                 fee_rate = float(price)
-                charge_fee = charged_energy * fee_rate  * pricing_rate
+            charge_fee += period_energy * fee_rate * pricing_rate
 
         self.t_info = {
-            "record_time": get_utc_timestamp(),
-            "charging_power": self.meter['power'],
-            "charged_energy": charged_energy,
-            "charge_fee": charge_fee,
-            "meter_value": self.meter['total_energy'],
-            "elpsed_time": elpsed_time,
-            "tou_price": tou_price,
-            "tou_name": tou_name,
-            "last_update": get_utc_timestamp()
+            'record_time': now,
+            'charging_power': self.meter['power'],
+            'charged_energy': round(meter - self.t_start['meter_start'], 2),
+            'charge_fee': charge_fee,
+            'meter_value': meter,
+            'elpsed_time': elapsed,
+            'tou_price': tou_price,
+            'tou_name': tou_name,
+            'last_update': now,
         }
-        t_id = self.t_start['transaction_id']
-        file_name = f'{TRA_LOG_PATH}/{t_id}_{self.charger_id}.log'
-        with open(file_name, mode = 'a', encoding = 'utf-8') as fw:
-            fw.write(json.dumps(self.t_info)+'\n')
-
-        return charged_energy
+        self._write_samples(self.t_info)
+        return period_energy
 
     async def stop_transaction(self):
-        logger.info(f'{self.charger_id} Stop Transaction.')
-        self.switch = False
-        self.log_t_info()
+        async with self._transaction_lock:
+            if not self.t_start:
+                return
+            self.switch = False
+            if not self._pending_stop:
+                self.log_t_info()
+                self._pending_stop = True
 
-        # SQL
-        update_data = {
-            'TotalEnergy': self.t_info['charged_energy'],
-            'Fee': self.t_info['charge_fee'],
-            'StopTime': get_utc_timestamp()
-        }
-        t_id = self.t_start['transaction_id']
-        sql = my_sql.get_sql_of_update(table = 'Transaction', data = update_data, like = {'TransactionId': t_id})
-        await my_sql.link_and_exec(sql, commit=True)
-
-        # 扣錢
-        account = self.user_info['Account']
-        fee = self.t_info['charge_fee']
-        sql = my_sql.get_sql_of_fee_settle(price = fee, account = account)
-        await my_sql.link_and_exec(sql, commit=True)
-
-        # 清除
-        self.user_info = {}
-        self.t_info = {}
-        self.t_start = {}
-        self.charge_timer = 0
-        await asyncio.sleep(0.1)
+            await settle_transaction(
+                charger_id=self.charger_id, transaction_id=self.t_start['transaction_id'],
+                account=self.user_info['Account'], stop_time=self.t_info['last_update'],
+                energy=self.t_info['charged_energy'], fee=self.t_info['charge_fee'],
+            )
+            self.user_info = {}
+            self.t_info = {}
+            self.t_start = {}
+            self.charge_timer = 0
+            self.low_power = 0
+            self._pending_stop = False
 
     async def during_transaction(self):
         self.charge_timer += 1
         if self.charge_timer >= 7:
-            charged_energy = self.log_t_info()
+            period_energy = self.log_t_info()
             logger.info(f'{self.charger_id} Meter: {self.meter}')
-            if charged_energy <= 0.1:
+            if period_energy <= 0.1:
                 self.low_power += 1
                 logger.info(f'{self.charger_id} Low Power Output Detected.({self.low_power}/3)')
+            else:
+                self.low_power = 0
             if self.low_power >=3:
                 logger.info(f'{self.charger_id}                      Looks Like No EV is Charging. Transaction Will Stop Automatically.')
                 await self.stop_transaction()
-                self.low_power = 0
+                return
             self.charge_timer = 0
 
         await asyncio.sleep(0.1)
 
     async def control_loop(self):
-        if self.card != '00000000' and self.meter['switch'] == False:
-            sql = my_sql.get_sql_of_query(target = ['Account', 'Balance', 'Deactive', 'LineUid', 'Name', 'PricingRate', 'CardId'], table = 'User', like = {'CardId': f'{self.card}'})
-            sql_result = await my_sql.link_and_exec(sql)
-            if len(sql_result) > 0:
+        new_card = self.card != '00000000' and self.card != self._last_card
+        self._last_card = self.card
+        if self._pending_stop:
+            await self.stop_transaction()
+            return
+        if self.t_start:
+            if new_card:
+                if self.card == self.user_info['CardId']:
+                    self.beep = 1
+                    await self.stop_transaction()
+                    return
+                self.beep = 2
+            if self.meter.get('switch'):
+                await self.during_transaction()
+        elif new_card and self.meter.get('switch') is False:
+            users = await my_sql.link_and_exec(
+                'SELECT `Account`, `Balance`, `Deactive`, `LineUid`, `Name`, `PricingRate`, `CardId` '
+                'FROM `User` WHERE `CardId` = %s', params=(self.card,),
+            )
+            if users:
+                await self.start_transaction(users[0])
                 self.beep = 1
-                await self.start_transaction(sql_result[0])
             else:
                 self.beep = 2
-        elif self.card != '00000000' and self.meter['switch'] == True:
-            if self.card == self.user_info['CardId']:
-                self.beep = 1
-                await self.stop_transaction()
-            else:
-                self.beep = 2
-        if self.meter['switch'] == True:
-            await self.during_transaction()
 
 @no_ocpp_charger.get('/')
 async def root(request: Request):
@@ -336,7 +328,10 @@ async def device1_control():
     if devices.runner[0] == True:
         local_device = devices.device[0]
         await local_device.device_com()
-        await local_device.control_loop()
+        try:
+            await local_device.control_loop()
+        except (TransactionError, MySQLError, ValueError):
+            logger.exception('%s transaction operation failed', local_device.charger_id)
     else:
         pass
 

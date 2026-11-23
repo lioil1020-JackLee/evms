@@ -29,6 +29,7 @@ coloredlogs.install(
 
 @ocpp.websocket("/{charger_id}")
 async def websocket_ocpp_endpoint(charger_id: str, websocket: WebSocket):
+    charger = None
     try:
         sql = my_sql.get_sql_of_query(target=['*'], table='Charger', like = {'ChargerId': charger_id})
         sql_result = await my_sql.link_and_exec(sql)
@@ -62,13 +63,13 @@ async def websocket_ocpp_endpoint(charger_id: str, websocket: WebSocket):
                 await charger.response_handler(recv)
 
     except WebSocketDisconnect:
-        if charger_id in Site.active_chargers:
+        if charger is not None and Site.active_chargers.get(charger_id) is charger:
             Site.active_chargers.pop(charger_id)
-        try:
-            sql = my_sql.get_sql_of_update(table='Charger', data = {'Online': 0},like = {'ChargerId': charger_id})
-            await my_sql.link_and_exec(sql, commit=True)
-        except:
-            pass
+            try:
+                sql = my_sql.get_sql_of_update(table='Charger', data = {'Online': 0},like = {'ChargerId': charger_id})
+                await my_sql.link_and_exec(sql, commit=True)
+            except Exception:
+                logger.exception('Could not mark %s offline', charger_id)
     except Exception as ex:
         logger.warning(str(ex))
 

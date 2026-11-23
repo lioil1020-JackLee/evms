@@ -104,9 +104,6 @@ class Link_MySQL():
         return f"UPDATE `User` SET `Balance`=`Balance`+'{paid}',`LastUpdate`='{get_utc_timestamp()}' WHERE (`Account` = '{account}');"
         # return f"UPDATE `User` SET `Balance`=`Balance`+'{paid}',`LastUpdate`='{int(time.time())}' WHERE (`UserId` = '{userId}');"
 
-    def get_sql_of_fee_settle(self, price, account):
-        return f"UPDATE `User` SET `Balance`=`Balance`-'{price}',`LastUpdate`='{get_utc_timestamp()}' WHERE (`Account` = '{account}');"
-
     async def exec(self, sql: str, commit = False):
         await self.cur.execute(sql)
         response = await self.cur.fetchall()
