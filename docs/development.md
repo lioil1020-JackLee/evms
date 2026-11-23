@@ -58,39 +58,70 @@ Set-Location evms_v2
 - 以站點既有的 DB、TOU、登入帳號、TLS 與設備設定為準。空庫初始化指令只適用於開發資料庫。
 - 將站點專用設定填入 `evms_v2/.env` 或服務環境變數。自訂 `EVMS_ASSETS_PATH` 時，使用儲存庫外的資料目錄。TLS 證書及私鑰可用 `EVMS_TLS_CERT` 與 `EVMS_TLS_KEY` 指定給 Linux TLS 腳本，或由反向代理終止 TLS。
 - 統一由 FastAPI 或同一個反向代理對外提供前端、API 與 WebSocket。React 依瀏覽器的來源選用 HTTP(S) 和 WS(S)。跨來源整合的允許清單使用 `EVMS_CORS_ORIGINS`。
-- 啟用 `EVMS_SQL_BACKUP_ENABLED=true` 前，確認 MySQL 用戶端的 `mysqldump` 在服務路徑內，且站點備份可讀取。排程每小時執行一次。
+- 啟用 `EVMS_SQL_BACKUP_ENABLED=true` 前，依下節用服務的執行帳號手動匯出、驗證並試還原。排程每小時整點執行一次。
 - `EVMS_LINE_SERVICE=true` 時需設定 `EVMS_LINE_CHANNEL_ACCESS_TOKEN`。LINE 事件查詢另用 `EVMS_LINE_EVENT_BASE_URL` 與 `EVMS_SITE`，事件服務須可通過 TLS 憑證驗證。
 - 更新後重新登入取得 JWT。手動控制與上傳 API 呼叫端也需帶 Bearer JWT。使用代理或私有網路限制設備 WebSocket 和站點介面的可達範圍。
 - 既有站點上線前須在站點資料庫執行 [人工對帳稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)。可重複執行。新版空庫結構已包含該表。請確認 `Transaction`、`User`、`Admin`、`LiveSettings` 和 `ModbusReconciliationAudit` 使用 InnoDB。既有已結算資料會視為已處理，舊版可能漏扣或同樁重複編號的資料需另行核對。
 - `EVMS_ASSETS_PATH` 須指向服務可讀寫且跨重啟保留的本機磁碟或持久卷。更新或搬移服務時，請保留 `schemas/transaction_log/`、`schemas/modbus_settlement.sqlite3` 與尚在使用的 SQLite 日誌檔，並且連接對應的 MySQL 資料庫。SQLite 紀錄由程式自動建立，沿用現有 MySQL 結構。依單一後端 worker 的方式部署，並在啟動新版前停止舊版。
 - 佇列尚有待結資料時，該樁須先完成結算才能再次刷卡開單。服務啟動時，已停留在感應區的卡片需移開再感應。
 
-### 備份、遷移與回復演練
+### SQL 備份與完整性驗證
 
-1. 正式切換前先讓進行中的充電交易完成結算，再停止舊版寫入。保存現行程式版本、站點設定、MySQL 完整備份，以及相同時點的 `EVMS_ASSETS_PATH`。本機資產備份須包含交易日誌與 `schemas/modbus_settlement.sqlite3`。複製後比對 SHA-256，並以實際還原確認備份檔可用。
-2. 把 SQL 備份副本匯入隔離實例的空資料庫。記錄各表筆數，按主鍵排序比對全欄位內容，並核對欄位、索引與資料表引擎。以 `Transaction.StopTime` 區分已結與未結交易。用站點備份演練時，使用 ASGI 測試客戶端執行登入及對帳 API，保持設備輪詢、LINE 與備份排程停用。扣款測試使用新建的合成會員、交易與管理員。
-3. 對演練庫執行 [001 稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)，再核對原表與歷史交易。新建的 `ModbusReconciliationAudit` 應為 InnoDB，第一次遷移後應為空表。人工結案須驗證併發、重送、只結案及稽核寫入失敗的回滾結果。
+使用與伺服器相容的 `mysqldump`（MySQL）或 `mariadb-dump`（MariaDB），在服務的 PATH 提供工具，或將 `EVMS_SQL_DUMP_EXECUTABLE` 設成執行檔的絕對路徑。未指定時優先尋找 `mysqldump`。備份沿用服務的 `EVMS_DB_*`，帳號需有讀取 EVMS 資料表和 schema、匯出表內資料與資料庫物件的權限。使用單一交易匯出，來源資料表須為 InnoDB。備份時暫停執行 DDL。
 
-以下為 Git Bash 或 Linux 的隔離演練範例。埠號、帳號及資料庫名稱請使用演練實例設定。先建立兩個空資料庫，分別供遷移和回復使用。
+在 `evms_v2/` 執行。站點可將 `--output-dir` 指向只有備份作業帳號可存取的資料目錄。
+
+```powershell
+$sql = ..\.venv\Scripts\python.exe -m evms.backup create --output-dir 'D:\evms-backups'
+if ($LASTEXITCODE -ne 0) { throw 'EVMS backup failed' }
+..\.venv\Scripts\python.exe -m evms.backup verify $sql
+```
+
+```bash
+sql=$(../.venv/bin/python -m evms.backup create --output-dir /srv/evms-backups) &&
+  ../.venv/bin/python -m evms.backup verify "$sql"
+```
+
+省略 `--output-dir` 時，手動和每小時排程皆寫入 `$EVMS_ASSETS_PATH/sql_backup/`。路徑按 UTC 日期分層，每次產生獨立目錄，內有同名的 `.sql` 和 `.sql.json`。匯出程式必須成功退出，且 SQL 要通過非空、檔頭、完成註記與來源資料表清單檢查，才會一併發布 SQL 與驗證清單。失敗會記錄原因且保留先前有效備份。
+
+- 搬移或複製時保留同目錄下的 SQL 與 JSON，再對副本執行 `python -m evms.backup verify <備份.sql>`。清單記錄 UTC 時間、大小、SHA-256 與資料表，正式回復仍須實際匯入空庫核對資料。
+- 稽核表遷移後的回復備份使用 `python -m evms.backup verify <備份.sql> --require-audit`，確認包含 `ModbusReconciliationAudit`。
+- 舊版 SQL 沒有清單時，可用 `python -m evms.backup verify <舊備份.sql> --legacy` 檢查檔頭、結尾和核心表。對原檔與副本比對 SHA-256，並以實際回復確認內容。
+- 服務日誌如果顯示資料表清單讀取失敗或 `1045 Access denied`，用服務帳號的 `EVMS_DB_*` 檢查帳密、MySQL 帳號來源主機限制和權限，再手動重試匯出及驗證。檢查備份目錄時以通過驗證的最新備份為準。
+
+### 遷移與回復演練
+
+1. 正式切換前先讓進行中的充電交易完成結算，再停止舊版寫入。保存現行程式版本、站點設定、通過驗證的 SQL 備份，以及相同時點的 `EVMS_ASSETS_PATH` 副本。資產副本須包含交易日誌、`schemas/modbus_settlement.sqlite3` 及其尚在使用的 SQLite 日誌檔。
+2. 把 SQL 備份與驗證清單複製到演練環境，驗證副本後匯入隔離實例的空資料庫。記錄各表筆數，按主鍵排序比對全欄位內容，並核對欄位、索引與資料表引擎。以 `Transaction.StopTime` 區分已結與未結交易。用站點備份演練時，使用 ASGI 測試客戶端執行登入及對帳 API，保持設備輪詢、LINE 與備份排程停用。扣款測試使用新建的合成會員、交易與管理員。
+3. 對演練庫執行兩次 [001 稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)，核對原表與歷史交易。新建的 `ModbusReconciliationAudit` 應為 InnoDB，第一次遷移後應為空表。人工結案須驗證併發、重送、只結案及稽核寫入失敗的回滾結果。
+4. 合成結案後暫停演練庫寫入，再匯出並執行 `verify --require-audit`。把該備份和同時點的資產副本還原到另一個空庫，逐表比對並重送已結案的請求，核對餘額與稽核筆數。
+
+以下為 Git Bash 或 Linux 的隔離演練範例。從儲存庫根目錄執行，埠號、帳號及資料庫名稱請使用演練實例設定。先建立三個空資料庫，供遷移、遷移前回復及結案後回復使用。
 
 ```bash
 mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rehearsal < site-pre-migration.sql
 mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rehearsal < evms_v2/db/migrations/001_modbus_reconciliation.sql
 mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rollback < site-pre-migration.sql
+mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_restored < site-post-migration.sql
 ```
 
 - **切換前若需回復**，把遷移前備份還原到獨立的空資料庫，核對原表、全部歷史交易及未結狀態，再用對應的站點資產與程式版本測試啟動。
 - **已有結案或扣款後若需回復**，先停止新寫入並保存現況。用含 `ModbusReconciliationAudit` 的備份和相符的站點資產回復到獨立資料庫，核對交易、餘額與稽核紀錄是否來自同一時點。重送已結案的請求，確認服務回傳原結果且餘額及稽核筆數維持原值。若備份時點後仍有新的交易或扣款，先依站點帳務流程核對差異，再決定切換方式。
 
+正式切換時，在停止舊版寫入期間完成遷移並核對交易筆數與稽核表。啟動新版前，重新匯出並以 `verify --require-audit` 驗證一次。啟動後確認排程日誌有成功發布紀錄。
+
 ### 2026-11-23 本機演練結果
 
-使用本機最新可完整匯入的非空 SQL 備份副本 `sql_20240311_13.sql`，在隔離的 MariaDB 11.4.14 演練。本機有 1,287 份檔名時點較新的空備份。正式切換仍需用站點當下的有效備份重跑確認。
+本機最近一份有效備份為 `sql_20240311_13.sql`，其後從 `sql_20240311_14.sql` 到 `sql_20240723_06.sql` 共 1,287 份空檔。舊版使用 shell 重導向直接建立目標檔，且未檢查匯出結果。既有日誌曾記錄 `mysqldump` 的 `1045 Access denied`，時間早於這批空檔，空檔當時的確切伺服器錯誤無法由現存日誌確認。
+
+本次以該有效備份的副本在本機 MariaDB 11.4.14 重跑。站點備份與實際站點上線尚未演練。
 
 | 驗證項目 | 結果 |
 | --- | --- |
+| 備份完整性與失敗處理 | 從隔離庫匯出 SQL 與清單並通過副本驗證。以錯誤密碼重試得到 1045，上一份有效備份內容一致。單元測試另驗證空檔、截斷、缺表、逾時及 SHA-256 不符會被擋下。 |
 | 重複執行遷移 | 執行兩次後，原有九表結構及全欄位逐列校驗值一致。102 筆歷史交易完整，含 92 筆已結及 10 筆未結。 |
-| 遷移前備份回復 | 還原至空白回復庫後，原有九表與 102 筆歷史交易一致。 |
+| 遷移前備份回復 | 用新版匯出遷移前備份並回復至空庫。原有九表及 102 筆歷史交易的全欄位內容一致。 |
 | 合成人工結案 | 兩位管理員併發提交並以不同金額重送後，5.224 元僅扣一次。只結案的交易扣款為零。模擬稽核寫入失敗時，交易及餘額同步回滾。 |
 | 結案後備份回復及重送 | 回復後十表一致，包含 102 筆原交易、3 筆合成交易與 2 筆合成結案稽核。重送後合成會員餘額維持 94.776 元。 |
 
-原始備份的 SHA-256 演練前後一致。上述結案測試走實際 FastAPI 路由，並使用合成會員及交易。
+原始備份的 SHA-256 演練前後一致。上述結案測試走實際 FastAPI 路由，使用合成會員及交易。另以隔離 MariaDB 執行完整回歸測試，35 項全數通過。

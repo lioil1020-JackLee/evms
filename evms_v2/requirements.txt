@@ -9,6 +9,7 @@ line-bot-sdk==3.27.0
 passlib==1.7.4
 pydantic==2.14.4
 pymodbus==3.5.4
+PyMySQL==1.2.4
 python-dotenv==1.2.4
 python-jose[cryptography]==3.5.0
 python-multipart==0.0.34

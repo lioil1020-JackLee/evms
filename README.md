@@ -6,6 +6,7 @@ EVMS 提供充電樁監控、遠端控制、使用者與餘額管理、交易查
 
 - [系統架構與計費流程](docs/architecture.md)
 - [開發環境與啟動](docs/development.md)
+- [站點部署、SQL 備份與回復](docs/development.md#既有站點遷移)
 - [重構範圍與待驗證項目](docs/refactoring.md)
 
 原始版本標記見 [`evms_v2/current_version`](evms_v2/current_version)。GitHub 儲存庫用於管理程式及文件，站點設定、憑證、正式資料庫和交易紀錄由各站點保管。

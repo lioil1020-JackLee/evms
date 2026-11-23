@@ -1,8 +1,6 @@
 import asyncio
 import json
 import logging
-import os
-import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -16,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi_utilities import repeat_at
 
 from . import administration, chargers, line_bot, no_ocpp, security
+from .backup import BackupError, create_backup
 from .settings import (
     CORS_ORIGINS,
     FRONT_BUILD,
@@ -26,7 +25,6 @@ from .settings import (
     SERVER_EVENTS_PATH,
     SQL_BACKUP_ENABLED,
     SQL_BACKUP_PATH,
-    SQL_DB,
     STATIC_PATH,
     prepare_runtime_directories,
 )
@@ -148,33 +146,16 @@ async def server_shutdown_event():
     _record_server_event('Shutdown')
 
 
-def _backup_database():
-    now = datetime.now()
-    directory = Path(SQL_BACKUP_PATH) / f'{now:%Y_%m}' / f'{now:%d}'
-    directory.mkdir(parents=True, exist_ok=True)
-    destination = directory / f'sql_{now:%Y%m%d_%H}.sql'
-    command = ['mysqldump', '--host', SQL_DB['host'], '--port', str(SQL_DB['port']),
-               '--user', SQL_DB['user'], '--single-transaction', '--no-tablespaces', '--', SQL_DB['db']]
-    temp_path = None
-    try:
-        with NamedTemporaryFile(dir=directory, suffix='.tmp', delete=False) as backup:
-            temp_path = Path(backup.name)
-            subprocess.run(command, env={**os.environ, 'MYSQL_PWD': SQL_DB['password']},
-                           stdout=backup, stderr=subprocess.DEVNULL, check=True, timeout=900)
-        temp_path.replace(destination)
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
-
-
 if SQL_BACKUP_ENABLED:
     @app.on_event('startup')
     @repeat_at(cron='0 * * * *')
     async def bg_task_backup_sql():
         try:
-            await asyncio.to_thread(_backup_database)
-        except (OSError, subprocess.SubprocessError):
-            logger.exception('MySQL backup failed')
+            path = await asyncio.to_thread(create_backup, Path(SQL_BACKUP_PATH))
+        except (OSError, BackupError) as error:
+            logger.error('MySQL backup failed: %s', error)
+        else:
+            logger.info('Published verified MySQL backup: %s', path)
 
 
 app.include_router(chargers.ocpp, prefix='/ocpp', tags=['OCPP'])

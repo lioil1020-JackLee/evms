@@ -19,6 +19,7 @@ STATIC_PATH = f'{ASSETS_PATH}/static'
 FRONT_BUILD = PROJECT_PATH.parent / 'front' / 'dist'
 LINE_SERVICE = getenv('EVMS_LINE_SERVICE', '').lower() in {'1', 'true'}
 SQL_BACKUP_ENABLED = getenv('EVMS_SQL_BACKUP_ENABLED', '').lower() in {'1', 'true'}
+SQL_DUMP_EXECUTABLE = getenv('EVMS_SQL_DUMP_EXECUTABLE') or None
 LINE_EVENT_BASE_URL = getenv('EVMS_LINE_EVENT_BASE_URL', '').rstrip('/')
 LINE_CHANNEL_ACCESS_TOKEN = getenv('EVMS_LINE_CHANNEL_ACCESS_TOKEN', '')
 JWT_SECRET = getenv('EVMS_JWT_SECRET', '')
