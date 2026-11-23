@@ -64,3 +64,33 @@ Set-Location evms_v2
 - 既有站點上線前須在站點資料庫執行 [人工對帳稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)。可重複執行。新版空庫結構已包含該表。請確認 `Transaction`、`User`、`Admin`、`LiveSettings` 和 `ModbusReconciliationAudit` 使用 InnoDB。既有已結算資料會視為已處理，舊版可能漏扣或同樁重複編號的資料需另行核對。
 - `EVMS_ASSETS_PATH` 須指向服務可讀寫且跨重啟保留的本機磁碟或持久卷。更新或搬移服務時，請保留 `schemas/transaction_log/`、`schemas/modbus_settlement.sqlite3` 與尚在使用的 SQLite 日誌檔，並且連接對應的 MySQL 資料庫。SQLite 紀錄由程式自動建立，沿用現有 MySQL 結構。依單一後端 worker 的方式部署，並在啟動新版前停止舊版。
 - 佇列尚有待結資料時，該樁須先完成結算才能再次刷卡開單。服務啟動時，已停留在感應區的卡片需移開再感應。
+
+### 備份、遷移與回復演練
+
+1. 正式切換前先讓進行中的充電交易完成結算，再停止舊版寫入。保存現行程式版本、站點設定、MySQL 完整備份，以及相同時點的 `EVMS_ASSETS_PATH`。本機資產備份須包含交易日誌與 `schemas/modbus_settlement.sqlite3`。複製後比對 SHA-256，並以實際還原確認備份檔可用。
+2. 把 SQL 備份副本匯入隔離實例的空資料庫。記錄各表筆數，按主鍵排序比對全欄位內容，並核對欄位、索引與資料表引擎。以 `Transaction.StopTime` 區分已結與未結交易。用站點備份演練時，使用 ASGI 測試客戶端執行登入及對帳 API，保持設備輪詢、LINE 與備份排程停用。扣款測試使用新建的合成會員、交易與管理員。
+3. 對演練庫執行 [001 稽核表遷移](../evms_v2/db/migrations/001_modbus_reconciliation.sql)，再核對原表與歷史交易。新建的 `ModbusReconciliationAudit` 應為 InnoDB，第一次遷移後應為空表。人工結案須驗證併發、重送、只結案及稽核寫入失敗的回滾結果。
+
+以下為 Git Bash 或 Linux 的隔離演練範例。埠號、帳號及資料庫名稱請使用演練實例設定。先建立兩個空資料庫，分別供遷移和回復使用。
+
+```bash
+mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rehearsal < site-pre-migration.sql
+mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rehearsal < evms_v2/db/migrations/001_modbus_reconciliation.sql
+mariadb --protocol=TCP --host=127.0.0.1 --port=3307 --user=evms_rehearsal --password --database=evms_rollback < site-pre-migration.sql
+```
+
+- **切換前若需回復**，把遷移前備份還原到獨立的空資料庫，核對原表、全部歷史交易及未結狀態，再用對應的站點資產與程式版本測試啟動。
+- **已有結案或扣款後若需回復**，先停止新寫入並保存現況。用含 `ModbusReconciliationAudit` 的備份和相符的站點資產回復到獨立資料庫，核對交易、餘額與稽核紀錄是否來自同一時點。重送已結案的請求，確認服務回傳原結果且餘額及稽核筆數維持原值。若備份時點後仍有新的交易或扣款，先依站點帳務流程核對差異，再決定切換方式。
+
+### 2026-11-23 本機演練結果
+
+使用本機最新可完整匯入的非空 SQL 備份副本 `sql_20240311_13.sql`，在隔離的 MariaDB 11.4.14 演練。本機有 1,287 份檔名時點較新的空備份。正式切換仍需用站點當下的有效備份重跑確認。
+
+| 驗證項目 | 結果 |
+| --- | --- |
+| 重複執行遷移 | 執行兩次後，原有九表結構及全欄位逐列校驗值一致。102 筆歷史交易完整，含 92 筆已結及 10 筆未結。 |
+| 遷移前備份回復 | 還原至空白回復庫後，原有九表與 102 筆歷史交易一致。 |
+| 合成人工結案 | 兩位管理員併發提交並以不同金額重送後，5.224 元僅扣一次。只結案的交易扣款為零。模擬稽核寫入失敗時，交易及餘額同步回滾。 |
+| 結案後備份回復及重送 | 回復後十表一致，包含 102 筆原交易、3 筆合成交易與 2 筆合成結案稽核。重送後合成會員餘額維持 94.776 元。 |
+
+原始備份的 SHA-256 演練前後一致。上述結案測試走實際 FastAPI 路由，並使用合成會員及交易。
