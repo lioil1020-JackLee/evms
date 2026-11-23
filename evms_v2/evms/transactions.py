@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 
 import aiomysql
 
@@ -7,6 +8,30 @@ from .settings import SQL_DB
 
 class TransactionError(RuntimeError):
     """The stored transaction cannot safely be started or settled."""
+
+
+@dataclass(frozen=True)
+class OpenModbusTransaction:
+    charger_id: str
+    transaction_id: int
+    account: str | None
+    card_id: str
+    start_time: int
+    mode: str
+    matches: int
+
+
+async def list_open_modbus_transactions() -> list[OpenModbusTransaction]:
+    async with aiomysql.connect(**SQL_DB) as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute('''
+                SELECT t.`ChargerId`, t.`TransactionId`, t.`Account`, t.`CardId`, t.`StartTime`, t.`Mode`,
+                       (SELECT COUNT(*) FROM `Transaction` other
+                        WHERE other.`ChargerId` = t.`ChargerId` AND other.`TransactionId` = t.`TransactionId`)
+                FROM `Transaction` t
+                WHERE t.`ConnectorId` = 0 AND t.`StopTime` IS NULL
+            ''')
+            return [OpenModbusTransaction(*row) for row in await cursor.fetchall()]
 
 
 async def _find_transaction(cursor, charger_id, transaction_id):

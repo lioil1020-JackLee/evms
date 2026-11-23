@@ -31,7 +31,20 @@ Set-Location evms_v2
 
 一般 `unittest` 會執行費率與 Modbus 單元測試。要加跑資料庫測試，請啟動獨立的本機測試 MySQL／MariaDB，設定 `EVMS_TEST_DB_PORT`、`EVMS_TEST_DB_USER`、`EVMS_TEST_DB_PASSWORD` 後，在 `evms_v2/` 執行 `python -m unittest discover -s tests -v`。測試帳號需能建立、移除測試資料庫與建立觸發器。測試只連到 `127.0.0.1`，每項測試建立並移除一個隨機命名的 `evms_test_*` 資料庫。
 
-整合測試包含跨時段費用、重送、同一交易的併發扣款、同一會員的不同交易、會員缺失、歷史重複資料及資料庫寫入失敗後重試。Modbus 重啟測試會啟動新的 Python 程序並執行 FastAPI 啟動流程，驗證 MySQL 提交前失敗，以及提交後佇列尚未清除的中斷。資料庫整合測試在未指定 `EVMS_TEST_DB_PORT` 時跳過。
+整合測試包含跨時段費用、重送、同一交易的併發扣款、同一會員的不同交易、會員缺失、歷史重複資料及資料庫寫入失敗後重試。Modbus 重啟測試涵蓋三個中斷點：停充日誌落盤後、SQLite 快照寫入前的強制結束，MySQL 提交前寫入失敗，以及 MySQL 已提交但佇列尚未清除。測試使用新的 Python 程序執行 FastAPI 啟動流程，也驗證缺少日誌或停充證據時會標記人工對帳。未指定 `EVMS_TEST_DB_PORT` 時會跳過資料庫整合測試。
+
+## Modbus 人工對帳
+
+管理員登入後可透過 `/docs` 查詢 `GET /administration/modbusReconciliation`。清單以 `charger_id`、`transaction_id`、`reason`、`marked_at` 標示目前未結的人工項目。用樁號與交易編號對照 MySQL `Transaction` 與 `schemas/transaction_log/{交易編號}_{樁號}.log`，並核對電表及帳務。依站點帳務流程處理完成後，MySQL 已結算的記錄會退出目前清單。SQLite 保留對帳標記及可能已有的快照供查核。
+
+| 原因 | 對帳線索 |
+| --- | --- |
+| `missing_log`、`unreadable_log` | 交易日誌缺失或無法讀取 |
+| `incomplete_log`、`missing_stop_evidence` | 日誌截斷或只有一般採樣 |
+| `invalid_log`、`invalid_log_path`、`unexpected_record_after_stop`、`unsupported_mode` | 日誌格式、檔案位置、停充後額外紀錄或計費模式待確認 |
+| `identity_mismatch`、`ambiguous_transaction`、`missing_account` | 日誌與交易欄位不一致、交易編號不唯一或帳號缺失 |
+| `inconsistent_meter_or_fee`、`inconsistent_sample_time`、`missing_recorded_tariff` | 讀值、時間、費用或原費率需要核對 |
+| `settlement_conflict` | 快照與資料庫交易或會員狀態衝突，需先核對帳務 |
 
 ## 既有站點遷移
 
@@ -42,5 +55,5 @@ Set-Location evms_v2
 - `EVMS_LINE_SERVICE=true` 時需設定 `EVMS_LINE_CHANNEL_ACCESS_TOKEN`。LINE 事件查詢另用 `EVMS_LINE_EVENT_BASE_URL` 與 `EVMS_SITE`，事件服務須可通過 TLS 憑證驗證。
 - 更新後重新登入取得 JWT。手動控制與上傳 API 呼叫端也需帶 Bearer JWT。使用代理或私有網路限制設備 WebSocket 和站點介面的可達範圍。
 - 本次計費更新沿用既有資料表。請先停止舊版服務，確認 `Transaction`、`User` 和 `LiveSettings` 使用 InnoDB，並對帳處理未結交易、同樁重複編號及可能已寫入 `StopTime` 卻未扣款的歷史資料，再啟用新版。既有已結算資料會視為已處理，歷史差異需另行對帳。
-- `EVMS_ASSETS_PATH` 須指向服務可讀寫且跨重啟保留的本機磁碟或持久卷。Modbus 停充佇列位於 `schemas/modbus_settlement.sqlite3`，由程式自動建立，沿用現有 MySQL 結構。更新或搬移服務時，請保留該站點的 SQLite 檔案與尚在使用的 SQLite 日誌檔，並連接對應的 MySQL 資料庫。請勿把佇列當成交易明細檔或暫存檔清除。
+- `EVMS_ASSETS_PATH` 須指向服務可讀寫且跨重啟保留的本機磁碟或持久卷。更新或搬移服務時，請保留 `schemas/transaction_log/`、`schemas/modbus_settlement.sqlite3` 與尚在使用的 SQLite 日誌檔，並且連接對應的 MySQL 資料庫。SQLite 紀錄由程式自動建立，沿用現有 MySQL 結構。依單一後端 worker 的方式部署，並在啟動新版前停止舊版。
 - 佇列尚有待結資料時，該樁須先完成結算才能再次刷卡開單。服務啟動時，已停留在感應區的卡片需移開再感應。

@@ -3,11 +3,13 @@ from starlette.responses import FileResponse, JSONResponse
 
 from pydantic import BaseModel
 import json, os
+from .modbus_settlement import stop_journal
 from .public import Link_MySQL, get_utc_timestamp
 from .settings import SQL_DB
 from .security import authenticate_user, get_password_hash
 from .settings import API_PERMIT, TRA_LOG_PATH, TOU_PATH
 from .public import Tou_Toolbox
+from .transactions import list_open_modbus_transactions
 
 import json
 
@@ -378,6 +380,16 @@ async def change_password(request: Request, response: Response, item: Change_Pas
         return return_fail_message({}, str(ex))
 
 ########## 顯示LOG ##########
+@crud.get('/modbusReconciliation')
+async def list_modbus_reconciliation():
+    marks = stop_journal.reviews()
+    if not marks:
+        return []
+    unresolved = {(item.charger_id, item.transaction_id) for item in await list_open_modbus_transactions()}
+    return [{**row, 'status': 'manual_reconciliation'} for row in marks
+            if (row['charger_id'], row['transaction_id']) in unresolved]
+
+
 @crud.get('/transactionLog')
 async def get_transaction_list(request: Request, response: Response):
     try:

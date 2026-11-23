@@ -12,8 +12,9 @@ from uuid import uuid4
 
 import aiomysql
 
-from evms import no_ocpp, transactions
+from evms import administration, no_ocpp, transactions
 from evms.charger_handler import handler
+from evms.modbus_recovery import STOP_EVENT
 from evms.modbus_settlement import ModbusSettlementJournal
 from evms.seed_dev_db import seed
 from evms.transactions import TransactionError, create_transaction, settle_transaction
@@ -42,6 +43,7 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(handler, 'TRA_LOG_PATH', str(self.logs)))
         self.enterContext(patch.object(no_ocpp, 'TRA_LOG_PATH', str(self.logs)))
         self.enterContext(patch.object(no_ocpp, 'stop_journal', self.journal))
+        self.enterContext(patch.object(administration, 'stop_journal', self.journal))
         schema = Path(__file__).resolve().parents[1] / 'db' / 'schema.sql'
         for statement in schema.read_text(encoding='utf-8').split(';'):
             if statement.strip():
@@ -84,7 +86,7 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
         [(balance,)] = await self._execute('SELECT `Balance` FROM `User` WHERE `Account`=%s', ('qa-member',))
         return balance
 
-    async def _restart_service(self):
+    async def _run_service_process(self, script, expected_exit=0):
         env = {
             **os.environ,
             'EVMS_ASSETS_PATH': str(self.assets),
@@ -97,10 +99,23 @@ class TransactionIntegrationTest(unittest.IsolatedAsyncioTestCase):
             'EVMS_SQL_BACKUP_ENABLED': 'false',
             'EVMS_LINE_SERVICE': 'false',
         }
-        # A fresh Python process runs the normal FastAPI startup handlers. The
-        # charger is deliberately absent, so the job cannot obtain a new sample.
         process = await asyncio.create_subprocess_exec(
-            sys.executable, '-c', '''
+            sys.executable, '-c', script,
+            cwd=Path(__file__).resolve().parents[1], env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        self.assertEqual(process.returncode, expected_exit, output.decode(errors='replace'))
+
+    async def _restart_service(self):
+        # A fresh process uses the normal FastAPI startup handlers. With no
+        # charger configured it has no way to obtain a new meter sample.
+        await self._run_service_process('''
 import asyncio
 from evms.main import app
 from evms.no_ocpp import stop_journal
@@ -114,17 +129,7 @@ async def start():
         raise RuntimeError('Modbus settlement still pending after service startup')
 
 asyncio.run(start())
-''',
-            cwd=Path(__file__).resolve().parents[1], env=env,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-        )
-        try:
-            output, _ = await asyncio.wait_for(process.communicate(), timeout=20)
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
-        self.assertEqual(process.returncode, 0, output.decode(errors='replace'))
+''')
 
     async def _modbus_charger(self, mode='power:tou'):
         with patch.object(no_ocpp, 'AsyncModbusTcpClient'):
@@ -276,6 +281,74 @@ asyncio.run(start())
         self.assertEqual(self.journal.pending(), [])
         self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), closed)
         self.assertAlmostEqual(await self._balance(), 95.2, places=3)
+
+    async def test_modbus_process_exit_before_sqlite_replays_durable_stop_once(self):
+        await self._run_service_process('''
+import asyncio
+import os
+from unittest.mock import patch
+from evms import no_ocpp
+
+async def run():
+    charger = no_ocpp.no_ocpp('127.0.0.1', 502, 'QA-MODBUS', 7000, 'Test', 901, 'power:tou', 0)
+    member = {'Account': 'qa-member', 'CardId': 'ABCDEF01', 'Name': 'Test Member',
+              'LineUid': None, 'Balance': 100, 'PricingRate': 0.8}
+    charger.meter = {'total_energy': 10.0, 'power': 7}
+    with patch.object(no_ocpp, 'get_utc_timestamp', side_effect=[100, 130, 190]):
+        await charger.start_transaction(member)
+        with patch.object(charger, 'get_tou', side_effect=[('sub_peak', 3.63), ('peak', 5.8)]):
+            charger.meter['total_energy'] = 11.0
+            charger.log_t_info()
+            charger.meter['total_energy'] = 11.5
+            with patch.object(no_ocpp.stop_journal, 'record', side_effect=lambda stop: os._exit(23)):
+                await charger.stop_transaction()
+
+asyncio.run(run())
+''', expected_exit=23)
+        [(transaction_id,)] = await self._execute('SELECT `TransactionId` FROM `Transaction`')
+        self.assertFalse(self.journal.path.exists())
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
+        log = self.logs / f'{transaction_id}_QA-MODBUS.log'
+        self.assertEqual(json.loads(log.read_text(encoding='utf-8').splitlines()[-1])['event'], STOP_EVENT)
+        self.assertEqual(await self._balance(), 100)
+
+        await self._execute('UPDATE `User` SET `PricingRate`=3 WHERE `Account`=%s', ('qa-member',))
+        await self._execute('UPDATE `LiveSettings` SET `Tou`=%s WHERE `Name`=%s', ('changed-rate', 'Default'))
+        await self._restart_service()
+        await self._restart_service()
+        stopped, energy, fee = await self._charge(transaction_id, 'QA-MODBUS')
+        self.assertEqual((stopped, energy), (190, 1.5))
+        self.assertAlmostEqual(fee, 5.224, places=3)
+        self.assertAlmostEqual(await self._balance(), 94.776, places=3)
+        self.assertEqual(self.journal.pending(), [])
+        self.assertEqual(await administration.list_modbus_reconciliation(), [])
+
+    async def test_modbus_restart_marks_insufficient_records_for_manual_reconciliation(self):
+        charger = await self._modbus_charger('power:4')
+        transaction_id = charger.t_start['transaction_id']
+        self._set_meter(charger, 2 * 65536 + 50)
+        charger.log_t_info()  # A valid interval without proof of a final stop.
+        missing_id = await self._create(charger='QA-MISSING', connector=0)
+        damaged_id = await self._create(charger='QA-DAMAGED', connector=0)
+        header = {**charger.t_start, 'charger_id': 'QA-DAMAGED', 'transaction_id': damaged_id, 'start_time': 10}
+        (self.logs / f'{damaged_id}_QA-DAMAGED.log').write_text(
+            json.dumps(header) + '\n' + '{"event":"modbus_stop"', encoding='utf-8',
+        )
+        with self.assertLogs('noOCPP', level='WARNING'):
+            await no_ocpp.recover_unqueued_stops()
+        marks = await administration.list_modbus_reconciliation()
+        self.assertEqual({(row['transaction_id'], row['reason'], row['status']) for row in marks}, {
+            (transaction_id, 'missing_stop_evidence', 'manual_reconciliation'),
+            (missing_id, 'missing_log', 'manual_reconciliation'),
+            (damaged_id, 'incomplete_log', 'manual_reconciliation'),
+        })
+        await self._restart_service()
+        self.assertEqual(await administration.list_modbus_reconciliation(), marks)
+        self.assertEqual(self.journal.pending(), [])
+        self.assertEqual(await self._charge(transaction_id, 'QA-MODBUS'), (None, None, None))
+        self.assertEqual(await self._charge(missing_id, 'QA-MISSING'), (None, None, None))
+        self.assertEqual(await self._charge(damaged_id, 'QA-DAMAGED'), (None, None, None))
+        self.assertEqual(await self._balance(), 100)
 
     async def test_ocpp_start_reconnect_and_concurrent_stop_use_the_same_transaction(self):
         await self._execute(

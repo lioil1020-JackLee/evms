@@ -1,9 +1,11 @@
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .transactions import settle_transaction
+from .settings import MODBUS_STOP_DB
+from .transactions import TransactionError, settle_transaction
 
 
 @dataclass(frozen=True)
@@ -14,6 +16,10 @@ class ModbusStop:
     stop_time: int
     energy: float
     fee: float
+
+
+class ManualReconciliationRequired(TransactionError):
+    """A recorded manual review prevents an automatic debit."""
 
 
 class ModbusSettlementJournal:
@@ -34,6 +40,15 @@ class ModbusSettlementJournal:
                     stop_time INTEGER NOT NULL,
                     energy REAL NOT NULL,
                     fee REAL NOT NULL,
+                    PRIMARY KEY (charger_id, transaction_id)
+                )
+            ''')
+            db.execute('''
+                CREATE TABLE IF NOT EXISTS manual_review (
+                    charger_id TEXT NOT NULL,
+                    transaction_id INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    marked_at INTEGER NOT NULL,
                     PRIMARY KEY (charger_id, transaction_id)
                 )
             ''')
@@ -63,13 +78,43 @@ class ModbusSettlementJournal:
         if not self.path.exists():
             return False
         with self._connect() as db:
-            return db.execute('SELECT 1 FROM pending_stop WHERE charger_id = ? LIMIT 1',
-                              (charger_id,)).fetchone() is not None
+            # Reviewed rows are retained for evidence. MySQL separately blocks
+            # new charging while the earlier transaction remains open.
+            return db.execute('''
+                SELECT 1 FROM pending_stop p WHERE p.charger_id = ?
+                AND NOT EXISTS (SELECT 1 FROM manual_review r WHERE r.charger_id = p.charger_id
+                                AND r.transaction_id = p.transaction_id)
+                LIMIT 1
+            ''', (charger_id,)).fetchone() is not None
+
+    def mark_review(self, charger_id: str, transaction_id: int, reason: str) -> None:
+        with self._connect() as db:
+            db.execute('''
+                INSERT INTO manual_review (charger_id, transaction_id, reason, marked_at)
+                VALUES (?, ?, ?, ?) ON CONFLICT (charger_id, transaction_id) DO NOTHING
+            ''', (charger_id, transaction_id, reason, int(time.time())))
+
+    def reviews(self) -> list[dict]:
+        if not self.path.exists():
+            return []
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                'SELECT charger_id, transaction_id, reason, marked_at FROM manual_review '
+                'ORDER BY marked_at, charger_id, transaction_id',
+            )]
 
     async def settle(self, stop: ModbusStop) -> None:
+        with self._connect() as db:
+            if db.execute('SELECT 1 FROM manual_review WHERE charger_id = ? AND transaction_id = ?',
+                          (stop.charger_id, stop.transaction_id)).fetchone():
+                raise ManualReconciliationRequired(f'Modbus transaction {stop.transaction_id} requires review')
         await settle_transaction(charger_id=stop.charger_id, transaction_id=stop.transaction_id,
                                  account=stop.account, stop_time=stop.stop_time, energy=stop.energy, fee=stop.fee)
         # Both a fresh commit and an already-settled result make removal safe.
         with self._connect() as db:
             db.execute('DELETE FROM pending_stop WHERE charger_id = ? AND transaction_id = ?',
                        (stop.charger_id, stop.transaction_id))
+
+
+stop_journal = ModbusSettlementJournal(MODBUS_STOP_DB)

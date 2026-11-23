@@ -11,7 +11,7 @@
 | Modbus | [`no_ocpp.py`](../evms_v2/evms/no_ocpp.py) | 讀取電表及控制非 OCPP 設備，原本的週期控制迴圈只處理第一台設備 |
 | 資料存取 | [`public.py`](../evms_v2/evms/public.py) | MySQL 查詢、寫入與 TOU 資料轉換 |
 | 開單與結算 | [`transactions.py`](../evms_v2/evms/transactions.py) | 分配交易編號，依充電樁與交易編號鎖定並結算單筆交易 |
-| Modbus 停充恢復 | [`modbus_settlement.py`](../evms_v2/evms/modbus_settlement.py) | 保存停充快照，重啟後重試並清除已確認的快照 |
+| Modbus 停充恢復 | [`modbus_recovery.py`](../evms_v2/evms/modbus_recovery.py)、[`modbus_settlement.py`](../evms_v2/evms/modbus_settlement.py) | 驗證交易日誌、保存停充快照、重試結算及標記人工對帳 |
 
 啟動腳本使用 `evms.main:app`。`evms.main2:app` 沿用相同應用程式，供仍使用舊模組名稱的呼叫端匯入。
 
@@ -22,11 +22,12 @@
 3. 採樣期間以相鄰有效讀數的正向差額計算增量。Modbus 的 `charged_energy` 表示本次交易的累計 kWh，電量費用逐段乘以固定費率或採樣時刻的時間電價，再乘會員倍率並累加。重複讀值與倒退讀值的增量為零。低功率停充用每段增量判斷。按時及按次計費仍按各自費率規則計算，並記錄累計電量。
 4. 開單會鎖定 `LiveSettings.Default`，在同一次提交內更新計數器與建立交易。同一充電樁的同一槍口有未結算交易時會拒絕另開一筆。OCPP 可依開單日誌確認重連後的未結算開單請求。
 5. 結算以 `ChargerId` 和 `TransactionId` 找到唯一 `Transaction` 記錄、鎖定記錄及會員列，將停止時間、總電量、費用及會員扣款一次提交。已填寫 `StopTime` 的交易視為已結算。OCPP 等提交成功才確認停止，重送時直接確認既有交易。遇到寫入失敗，OCPP 回傳 `InternalError` 供設備重送。
-6. Modbus 停充時先將樁號、交易編號、會員帳號、停止時間、累計電量及累計費用提交至本機 SQLite，再嘗試 MySQL 結算。同一筆交易保留第一份快照。服務啟動時及其後每 5 秒嘗試排空佇列，直接使用原停充數值。MySQL 完成結算或確認已有 `StopTime` 後，才移除待結記錄。電表離線或暫停輪詢期間也能補結算。
+6. Modbus 停充時先將標記為 `modbus_stop` 的最終電表讀值與累計費用寫入交易日誌並同步至磁碟，再將停充快照提交至本機 SQLite，最後嘗試 MySQL 結算。同一筆交易保留第一份快照。服務啟動及其後每 5 秒嘗試排空佇列，直接使用原停充數值。MySQL 完成結算或確認已有 `StopTime` 後，才移除待結記錄。
+7. 啟動時掃描槍口 `ConnectorId = 0` 的未結交易。已有 SQLite 快照的交易走原重試流程。其餘交易需有完整停充紀錄，且日誌的樁號、交易編號、帳號、卡號、開始時間、模式、累計電量及費用皆可核對，才重建快照並排入佇列。核對使用保存的會員倍率與分段費率，電表離線時也能重建。缺少停充證據、日誌截斷、欄位矛盾或交易身分不唯一時，會保留未結狀態並列入人工對帳。
 
 Modbus 停止時使用當時取得的最後一筆電表讀數，高字沿用既有格式中的低 8 位、低字使用 16 位，電度解析度為 0.01 kWh。若讀數下降，會記錄告警並保留先前最高讀數，等新讀數超過後再繼續累計。跨時段的單段電量以當次採樣時刻的費率計價。現場仍需確認實際電表字序、復歸及溢位行為。
 
-逐行 JSON 日誌供畫面查詢與 OCPP 恢復進行中交易。MySQL 判定結算是否完成，本機 SQLite 負責保存 Modbus 待結算資料。自動恢復以快照已成功寫入 SQLite 為前提。站點仍需人工核對舊版留下的未結交易，以及在停充快照寫入前中斷的交易。
+逐行 JSON 日誌也供畫面查詢與 OCPP 恢復進行中交易。MySQL 判定結算是否完成，本機 SQLite 保存 Modbus 待結資料與人工對帳原因。只有一般採樣的舊日誌可供人工核對，其最後一筆讀值可能早於實際停充。
 
 OCPP 監控頁面透過 WebSocket 取得程序內的設備和交易狀態。部署時使用單一後端 worker，讓排隊及進行中的交易由同一個程序管理。
 
@@ -37,6 +38,7 @@ OCPP 監控頁面透過 WebSocket 取得程序內的設備和交易狀態。部�
 | `/`、`/front_assets` | 管理頁面與前端資源 |
 | `POST /login` | OAuth2 表單登入，成功回傳 JWT |
 | `/administration/*` | 以登入權杖存取管理 API |
+| `GET /administration/modbusReconciliation` | 以登入權杖查詢仍未結算的 Modbus 人工對帳項目 |
 | `/ocpp/{charger_id}` | OCPP 1.6 設備 WebSocket |
 | `/liveStatus/*` | 即時狀態查詢及訂閱 |
 | `/manual/*` | 管理員登入後遠端啟停、重置或設定功率限制 |

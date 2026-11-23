@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import coloredlogs
 from aiomysql import MySQLError
@@ -13,17 +15,17 @@ from pymodbus.exceptions import ConnectionException, ModbusIOException
 from pymodbus.framer import ModbusRtuFramer
 
 from .charger_handler.tariff import get_tou_rate
-from .modbus_settlement import ModbusSettlementJournal, ModbusStop
+from .modbus_recovery import STOP_EVENT, RecoveryEvidenceError, recover_stop
+from .modbus_settlement import ModbusStop, stop_journal
 from .public import LOGGER_STYLES, Link_MySQL, Tou_Toolbox, get_utc_timestamp
-from .settings import MODBUS_STOP_DB, SQL_DB, TRA_LOG_PATH
-from .transactions import TransactionError, create_transaction
+from .settings import SQL_DB, TRA_LOG_PATH
+from .transactions import TransactionError, create_transaction, list_open_modbus_transactions
 
 
 # no_ocpp_charger = FastAPI()
 no_ocpp_charger = APIRouter()
 my_sql = Link_MySQL(SQL_DB)
 tou_tool = Tou_Toolbox()
-stop_journal = ModbusSettlementJournal(MODBUS_STOP_DB)
 
 logger = logging.getLogger('noOCPP')
 coloredlogs.install(
@@ -187,11 +189,14 @@ class no_ocpp():
             self.switch = True
             logger.info('%s started transaction %s', self.charger_id, t_id)
 
-    def _write_samples(self, *samples):
+    def _write_samples(self, *samples, durable=False):
         file_name = f"{TRA_LOG_PATH}/{self.t_start['transaction_id']}_{self.charger_id}.log"
         try:
             with open(file_name, mode='a', encoding='utf-8') as log:
                 log.write(''.join(json.dumps(sample, ensure_ascii=False) + '\n' for sample in samples))
+                if durable:
+                    log.flush()
+                    os.fsync(log.fileno())
         except OSError:
             logger.exception('Could not write Modbus transaction log %s', file_name)
 
@@ -250,10 +255,10 @@ class no_ocpp():
                     account=self.user_info['Account'], stop_time=self.t_info['last_update'],
                     energy=self.t_info['charged_energy'], fee=self.t_info['charge_fee'],
                 )
+                self._write_samples({**self.t_info, 'event': STOP_EVENT}, durable=True)
             if not self._stop_recorded:
                 self._pending_stop = stop_journal.record(self._pending_stop)
                 self._stop_recorded = True
-                self._write_samples(self.t_info)
 
             await stop_journal.settle(self._pending_stop)
             self.user_info = {}
@@ -320,18 +325,48 @@ class devices:
 
 
 @no_ocpp_charger.on_event('startup')
+async def recover_unqueued_stops():
+    transactions = await list_open_modbus_transactions()
+    known = {(item.charger_id, item.transaction_id) for item in stop_journal.pending()}
+    known.update((row['charger_id'], row['transaction_id']) for row in stop_journal.reviews())
+    for transaction in transactions:
+        key = (transaction.charger_id, transaction.transaction_id)
+        if key in known:
+            continue
+        try:
+            stop = recover_stop(Path(TRA_LOG_PATH), transaction)
+        except RecoveryEvidenceError as error:
+            stop_journal.mark_review(*key, str(error))
+            logger.warning('Modbus transaction %s on %s requires manual reconciliation: %s',
+                           transaction.transaction_id, transaction.charger_id, error)
+        else:
+            stop_journal.record(stop)
+        known.add(key)
+
+
+@no_ocpp_charger.on_event('startup')
 @repeat_every(seconds=5)
 async def retry_pending_stops():
     try:
         pending = stop_journal.pending()
+        review = {(row['charger_id'], row['transaction_id']) for row in stop_journal.reviews()}
     except (OSError, sqlite3.Error):
         logger.exception('Could not read the Modbus settlement journal')
         return
 
     for stop in pending:
+        if (stop.charger_id, stop.transaction_id) in review:
+            continue
         try:
             await stop_journal.settle(stop)
-        except (TransactionError, MySQLError, OSError, sqlite3.Error):
+        except TransactionError:
+            logger.exception('Modbus settlement %s on %s requires manual reconciliation',
+                             stop.transaction_id, stop.charger_id)
+            try:
+                stop_journal.mark_review(stop.charger_id, stop.transaction_id, 'settlement_conflict')
+            except (OSError, sqlite3.Error):
+                logger.exception('Could not mark the Modbus settlement for reconciliation')
+        except (MySQLError, OSError, sqlite3.Error):
             logger.exception('Modbus settlement %s on %s will be retried', stop.transaction_id, stop.charger_id)
 
 

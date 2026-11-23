@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from evms import no_ocpp
-from evms.modbus_settlement import ModbusSettlementJournal, ModbusStop
+from evms.modbus_settlement import ManualReconciliationRequired, ModbusSettlementJournal, ModbusStop
 
 
 class ModbusBillingTest(unittest.IsolatedAsyncioTestCase):
@@ -116,7 +116,7 @@ class ModbusBillingTest(unittest.IsolatedAsyncioTestCase):
             settle.assert_awaited_once_with(stop)
 
 
-class ModbusSettlementJournalTest(unittest.TestCase):
+class ModbusSettlementJournalTest(unittest.IsolatedAsyncioTestCase):
     def test_first_sample_survives_reopen_and_duplicate_record(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'modbus_settlement.sqlite3'
@@ -130,3 +130,16 @@ class ModbusSettlementJournalTest(unittest.TestCase):
             self.assertEqual(reopened.pending(), [stop])
             self.assertTrue(reopened.has_pending('QA-MODBUS'))
             self.assertFalse(reopened.has_pending('QA-OTHER'))
+
+    async def test_manual_review_preserves_snapshot_and_blocks_automatic_debit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            journal = ModbusSettlementJournal(Path(directory) / 'modbus_settlement.sqlite3')
+            stop = ModbusStop('QA-MODBUS', 1901, 'qa-member', 190, 1.5, 4.8)
+            journal.record(stop)
+            journal.mark_review(stop.charger_id, stop.transaction_id, 'settlement_conflict')
+            with (patch('evms.modbus_settlement.settle_transaction', new_callable=AsyncMock) as settle,
+                  self.assertRaises(ManualReconciliationRequired)):
+                await journal.settle(stop)
+            settle.assert_not_called()
+            self.assertEqual(journal.pending(), [stop])
+            self.assertFalse(journal.has_pending(stop.charger_id))
