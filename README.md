@@ -19,8 +19,22 @@ EVMS 提供充電樁監控、遠端控制、使用者與餘額管理、交易查
 - **稽核表遷移**會對含已結與未結交易的測試庫重複套用遷移，比對原表結構及全欄位資料。
 - **防重複扣款**會驗證併發結案只扣款一次，並在資料庫回復後重送結案，確認沿用原結果且餘額與稽核紀錄一致。工作流程也會執行既有計費與 Modbus 重啟回歸測試。
 
-合併到 `main` 前，在 PR 的 **Checks** 分頁確認 **Backup, migration, and billing** 已通過。也可在 Actions 找到對應的執行紀錄和測試日誌。 [GitHub Actions 執行紀錄](https://github.com/lioil1020-JackLee/evms/actions/workflows/evms-ci.yml)
+在 PR 的 **Checks** 分頁可查看 **Backup, migration, and billing** 的結果與日誌。 [GitHub Actions 執行紀錄](https://github.com/lioil1020-JackLee/evms/actions/workflows/evms-ci.yml)
 
-此私人儲存庫的目前方案不支援分支保護，合併前須人工確認測試通過。有支援私人儲存庫分支保護的方案時，可在 `main` 要求經由 PR 合併，將 GitHub Actions 提供的 **Backup, migration, and billing** 設為必要檢查，並將規則套用於管理員。 [GitHub 分支保護說明](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
+### 用腳本確認 CI 並合併
+
+在本機儲存庫根目錄使用 PowerShell 7.2 以上。Git Credential Manager 須已登入可合併 `lioil1020-JackLee/evms` PR 的 GitHub 帳號。將 `123` 換成你的 PR 編號。
+
+```powershell
+$prNumber = 123
+pwsh -NoProfile -File .\scripts\merge-evms-pr.ps1 -PullRequest $prNumber -CheckOnly
+pwsh -NoProfile -File .\scripts\merge-evms-pr.ps1 -PullRequest $prNumber
+```
+
+第一條指令只檢查。第二條在通過檢查後，把 PR 的提交壓成單一提交合併到 `main`。
+
+腳本只處理開啟且非草稿的 `main` PR。它會核對 PR 最新提交的 `pull_request` 執行，確認 EVMS CI 的最新一次執行、測試工作和測試步驟均成功，再帶入驗證過的提交 SHA 送出合併請求。如果 CI 仍在排隊、執行中、失敗、被跳過，或找不到可核對的執行，腳本會回傳非零結束碼。如果推送了新提交，須等該提交的 CI 通過。
+
+此私人儲存庫使用 GitHub Free。這項檢查由腳本執行，直接從 GitHub 網頁合併時仍須人工確認 **Checks**。 [GitHub 分支保護說明](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 
 本機可用相同的測試套件搭配獨立資料庫重跑。 [計費整合測試](docs/development.md#計費整合測試)
