@@ -10,3 +10,15 @@ EVMS 提供充電樁監控、遠端控制、使用者與餘額管理、交易查
 - [重構範圍與待驗證項目](docs/refactoring.md)
 
 原始版本標記見 [`evms_v2/current_version`](evms_v2/current_version)。GitHub 儲存庫用於管理程式及文件，站點設定、憑證、正式資料庫和交易紀錄由各站點保管。
+
+## GitHub Actions 自動驗證
+
+每次推送都會觸發 `EVMS CI`。每次執行會啟動獨立的 MariaDB 11.4 容器，只使用合成資料與測試帳密，無需設定站點連線或 GitHub Secrets。
+
+- **備份與回復**會實際匯出 SQL，檢查 SHA-256 與資料表清單後，將副本匯入空資料庫。另驗證匯出失敗時會保留先前的有效備份。
+- **稽核表遷移**會對含已結與未結交易的測試庫重複套用遷移，比對原表結構及全欄位資料。
+- **防重複扣款**會驗證併發結案只扣款一次，並在資料庫回復後重送結案，確認沿用原結果且餘額與稽核紀錄一致。工作流程也會執行既有計費與 Modbus 重啟回歸測試。
+
+查看某次推送時，選擇對應的執行紀錄並開啟 **Backup, migration, and billing** 檢視測試日誌。 [GitHub Actions 執行紀錄](https://github.com/lioil1020-JackLee/evms/actions/workflows/evms-ci.yml)
+
+本機可用相同的測試套件搭配獨立資料庫重跑。 [計費整合測試](docs/development.md#計費整合測試)

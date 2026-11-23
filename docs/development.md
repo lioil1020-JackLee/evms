@@ -29,7 +29,7 @@ Set-Location evms_v2
 
 ## 計費整合測試
 
-一般 `unittest` 會執行費率與 Modbus 單元測試。要加跑資料庫測試，請啟動獨立的本機測試 MySQL／MariaDB，設定 `EVMS_TEST_DB_PORT`、`EVMS_TEST_DB_USER`、`EVMS_TEST_DB_PASSWORD` 後，在 `evms_v2/` 執行 `python -m unittest discover -s tests -v`。測試帳號需能建立、移除測試資料庫與建立觸發器。測試只連到 `127.0.0.1`，每項測試建立並移除一個隨機命名的 `evms_test_*` 資料庫。
+一般 `unittest` 會執行費率、Modbus 與備份單元測試。要加跑資料庫測試，請啟動獨立的本機測試 MySQL／MariaDB，並在 PATH 提供同系列的匯出與匯入工具（`mariadb-dump` 和 `mariadb`，或 `mysqldump` 和 `mysql`）。設定 `EVMS_TEST_DB_PORT`、`EVMS_TEST_DB_USER`、`EVMS_TEST_DB_PASSWORD` 後，在 `evms_v2/` 執行 `python -m unittest discover -s tests -v`。測試帳號需能建立、移除測試資料庫與建立觸發器。測試只連到 `127.0.0.1`，並建立及移除隨機命名的 `evms_test_*` 資料庫。
 
 整合測試包含跨時段費用、重送、同一交易的併發扣款、同一會員的不同交易、會員缺失、歷史重複資料及資料庫寫入失敗後重試。Modbus 重啟測試涵蓋三個中斷點：停充日誌落盤後、SQLite 快照寫入前的強制結束，MySQL 提交前寫入失敗，以及 MySQL 已提交但佇列尚未清除。測試使用新的 Python 程序執行 FastAPI 啟動流程，也驗證缺少日誌或停充證據時會標記人工對帳。未指定 `EVMS_TEST_DB_PORT` 時會跳過資料庫整合測試。
 
