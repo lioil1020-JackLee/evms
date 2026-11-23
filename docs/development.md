@@ -1,0 +1,37 @@
+# 開發環境與啟動
+
+## 首次設定
+
+使用 Python 3.12、Node.js 22.12 以上版本，以及 MySQL 相容資料庫。從儲存庫根目錄在 Windows PowerShell 執行以下指令。
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r evms_v2/requirements.txt
+npm.cmd --prefix front ci
+npm.cmd --prefix front run build
+Copy-Item evms_v2/.env.example evms_v2/.env
+```
+
+Linux 可用 `python3.12 -m venv .venv`、`.venv/bin/python -m pip install -r evms_v2/requirements.txt`、`npm --prefix front ci` 及 `npm --prefix front run build`。將 `evms_v2/.env.example` 複製到 `evms_v2/.env`。
+
+將 `EVMS_DB_HOST`、`EVMS_DB_PORT`、`EVMS_DB_USER`、`EVMS_DB_PASSWORD`、`EVMS_DB_NAME` 填成開發資料庫設定。`EVMS_JWT_SECRET` 可用 `python -c "import secrets; print(secrets.token_hex(32))"` 產生，將輸出填入 `.env`。
+
+建立空的開發資料庫，由該資料庫執行 [`db/schema.sql`](../evms_v2/db/schema.sql)。這份 SQL 提供九個資料表的結構。用下列指令建立開發管理帳號、範例 TOU 與站點設定，執行時輸入開發用密碼。
+
+```powershell
+Set-Location evms_v2
+..\.venv\Scripts\python.exe -m evms.seed_dev_db --username dev-admin
+..\.venv\Scripts\python.exe -m unittest discover -s tests -v
+..\.venv\Scripts\python.exe -m uvicorn evms.main:app --host 127.0.0.1 --port 8000
+```
+
+在瀏覽器開啟 `http://127.0.0.1:8000/`。API 文件位於 `/docs`。Windows 可從根目錄執行 `evms_v2\evms_v2.bat`，Linux 可執行 `bash evms_v2/run-v2.sh`。開發前端時，在另一個終端執行 `npm --prefix front run dev` 後開啟 Vite 顯示的本機網址。Vite 將 API 與 WebSocket 轉發至 `http://127.0.0.1:8000`，可用 `EVMS_BACKEND_URL` 指定另一個開發後端。
+
+## 既有站點遷移
+
+- 以站點既有的 DB、TOU、登入帳號、TLS 與設備設定為準。空庫初始化指令只適用於開發資料庫。
+- 將站點專用設定填入 `evms_v2/.env` 或服務環境變數。自訂 `EVMS_ASSETS_PATH` 時，使用儲存庫外的資料目錄。TLS 證書及私鑰可用 `EVMS_TLS_CERT` 與 `EVMS_TLS_KEY` 指定給 Linux TLS 腳本，或由反向代理終止 TLS。
+- 統一由 FastAPI 或同一個反向代理對外提供前端、API 與 WebSocket。React 依瀏覽器的來源選用 HTTP(S) 和 WS(S)。跨來源整合的允許清單使用 `EVMS_CORS_ORIGINS`。
+- 啟用 `EVMS_SQL_BACKUP_ENABLED=true` 前，確認 MySQL 用戶端的 `mysqldump` 在服務路徑內，且站點備份可讀取。排程每小時執行一次。
+- `EVMS_LINE_SERVICE=true` 時需設定 `EVMS_LINE_CHANNEL_ACCESS_TOKEN`。LINE 事件查詢另用 `EVMS_LINE_EVENT_BASE_URL` 與 `EVMS_SITE`，事件服務須可通過 TLS 憑證驗證。
+- 更新後重新登入取得 JWT。手動控制與上傳 API 呼叫端也需帶 Bearer JWT。使用代理或私有網路限制設備 WebSocket 和站點介面的可達範圍。
